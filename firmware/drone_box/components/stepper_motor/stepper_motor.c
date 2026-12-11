@@ -17,7 +17,7 @@ static const gpio_num_t PINS[STEPPER_PHASES] = {
     (gpio_num_t)BOARD_STEPPER_IN2,
     (gpio_num_t)BOARD_STEPPER_IN3,
     (gpio_num_t)BOARD_STEPPER_IN4,
-};
+};  
 
 // Arduino `Stepper`'s four-pin full-step sequence, one nibble per phase with
 // IN1 in the high bit: 1010, 0110, 0101, 1001.

@@ -47,7 +47,7 @@ the `StepperMotorTest` sketch had it.
 | GPIO18 | IN4 | |
 | GND | GND | Common with the ESP32 and the driver supply |
 
-**200 steps/rev at 100 RPM**, full-step, either direction, both coils energised
+**200 steps/rev at 250 RPM**, full-step, either direction, both coils energised
 in every phase —
 the Arduino `Stepper` library's four-pin sequence, unchanged. Stopping
 **releases all four pins** rather than holding the last phase: full-step would
@@ -182,7 +182,7 @@ Anything else is ignored, including CR and LF. Each accepted command echoes the
 duty LEDC actually holds, e.g. `Direction: e, speed: 100%  [A=256 B=0]`.
 
 `c`, `w`, `f` are clockwise, counter-clockWise, oFf. Pressing the direction it
-is already turning reports its state (`Stepper: on clockwise, 100 rpm, 4521
+is already turning reports its state (`Stepper: on clockwise, 250 rpm, 4521
 steps`), so it doubles as the query key; pressing the **other** direction
 reverses it where it stands.
 
@@ -679,8 +679,9 @@ line in the file and the one most likely to be "simplified" by mistake later.
 
 ### Arduino parity
 
-The stepper keeps `StepperMotorTest.ino`'s pins, its 200 steps/rev, its 100 RPM
-and its phase sequence, so the motion is the same. What changed is the control
+The stepper keeps `StepperMotorTest.ino`'s pins, its 200 steps/rev
+and its phase sequence, so the motion is the same (the sketch ran at 100 RPM;
+this firmware runs at 250, set by `BOARD_STEPPER_RPM`). What changed is the control
 shape: the sketch's `loop()` was one turn forward, one turn back, with blocking
 `step()` calls and `delay(1000)` between them. Here it turns continuously while
 on, because that is what a button can express — and nothing blocks, because
@@ -884,11 +885,11 @@ running the level tests, or the timings will not match.
 | ID | Purpose | Input | Expected output | Expected behaviour |
 | --- | --- | --- | --- | --- |
 | S01 | Stepper off at boot | reset | — | All four pins low; shaft turns freely by hand |
-| S02 | Clockwise | `c` | `Stepper: on clockwise, 100 rpm (3000 us/step)` | Turns continuously, ~2 rev/s |
+| S02 | Clockwise | `c` | `Stepper: on clockwise, 250 rpm (1200 us/step)` | Turns continuously, ~4 rev/s |
 | S03 | Counter-clockwise | `f` then `w` | `Stepper: on counter-clockwise, …` | **Turns the opposite way to S02** — the direction test |
 | S04 | **Reverse while running** | `c`, then `w` | `Stepper: reversed to counter-clockwise` | Reverses without stopping; no timer restart |
 | S05 | Reverse back | then `c` | `Stepper: reversed to clockwise` | Reverses again, any number of times |
-| S06 | Same direction twice reports state | `c` `c` | `Stepper: on clockwise, 100 rpm, N steps` | Second press changes nothing; N rises ~333/s |
+| S06 | Same direction twice reports state | `c` `c` | `Stepper: on clockwise, 250 rpm, N steps` | Second press changes nothing; N rises ~833/s |
 | S07 | Step count does not unwind on reversal | `c`, note N, `w`, note N again | N keeps rising | Count is "how long turning", not a position |
 | S08 | Stepper off releases the coils | `c` then `f` | `Stepper: off (coils released)` | Stops; no holding torque, no warm driver |
 | S09 | `f` when already off | `f` | `Stepper: off` | No change |
@@ -932,7 +933,7 @@ running the level tests, or the timings will not match.
 | W21 | Dead-man covers authorised clients | `tools/dock_cli.py deadman --yes` | `STOP: web client stopped responding` | Stops ~1.5 s after the last poll |
 | W22 | Unauthorised poll cannot pet the dead-man | start a move, then poll unsigned | Stop still fires | 401s do not count as liveness |
 | W23 | Serial does not arm the dead-man | drive with `e` over serial only, wait | No stop | Technician is not interrupted |
-| W24 | Stepper from the web | tap **↻ Clockwise** | Stepper turns; status row reads `↻ clockwise · 100 rpm · N steps` | Serial log shows `web: c -> Stepper: on clockwise…` |
+| W24 | Stepper from the web | tap **↻ Clockwise** | Stepper turns; status row reads `↻ clockwise · 250 rpm · N steps` | Serial log shows `web: c -> Stepper: on clockwise…` |
 | W25 | Both directions from the web | tap **↺ Counter** | Turns the other way; row reads `↺ counter-clockwise` | Same path as `w` on serial |
 | W26 | **Reverse from the web** | while turning CW, tap **↺ Counter** | Reverses; the CW button becomes live and CCW greys out | Only the running direction is disabled |
 | W27 | Interlock shown in the page | tap either direction | Position and Manual buttons grey out, STOP does not | Advisory only; the dock refuses regardless |
@@ -1032,8 +1033,8 @@ have:
   position: it counts steps taken rather than net rotation, nothing detects a
   missed step, and the coils are released on stop, so the shaft can be moved by
   hand between runs.
-- **Stepper ramping.** Start, stop and reversal are all abrupt. At 100 RPM with
-  a light load that is fine; under load, or faster, a reversal can slip steps
+- **Stepper ramping.** Start, stop and reversal are all abrupt. At 250 RPM with
+  a light load that may be fine; under load, or faster, a reversal can slip steps
   and nothing notices. A real axis wants acceleration ramps and feedback.
 - **Unit tests beyond `command` and `auth`.** `actuator` and `positioner` talk
   to hardware
