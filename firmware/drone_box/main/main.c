@@ -1,6 +1,7 @@
 // Dock lift firmware: one linear actuator on ZK-5AD channel B (motor 2) plus a
 // four-wire stepper, ESP32-S3. Pins and tunables are in board_config.h.
-// Wiring: GPIO4 -> D2, GPIO5 -> D3, GPIO15-18 -> stepper IN1-IN4, grounds common.
+// Wiring: GPIO5 -> D3 (extend), GPIO4 -> D2 (retract), GPIO15-18 -> stepper IN1-IN4, grounds common.
+// Limit switches (NC, C -> GND): GPIO9 retract, GPIO10 stepper CCW, GPIO11 stepper CW.
 //
 // One mechanism, one supply, so one motor at a time: the firmware refuses the
 // second while the first is energised. See `controller` and the README.
@@ -22,6 +23,7 @@
 //                No ESP-IDF headers: unit tested on the host.
 //   actuator/    the two PWM pins, LEDC, decay modes.
 //   stepper_motor/ the four stepper GPIOs, stepped by timer, never blocking.
+//   limit_switch/ three NC limit switch inputs, polled by timer.
 //   positioner/  dead-reckoned levels, non-blocking timed moves.
 //   controller/  the single command path both clients share.
 //   auth/        request signing and replay window. No ESP-IDF headers.
@@ -88,7 +90,8 @@ static void banner(void)
 {
     printf("Ready: e/r/s, speed 5-9 (50-90%%), 0 = 100%%; 1-4 clamp to %d%%\n",
            SPEED_MIN_PCT);
-    printf("Diag:  A = hold GPIO4 high (no PWM), B = hold GPIO5 high\n");
+    printf("Diag:  A = hold GPIO%d high (no PWM), B = hold GPIO%d high\n",
+           BOARD_ACTUATOR_PIN_A, BOARD_ACTUATOR_PIN_B);
     printf("Decay: slow (brake off-phase). Press d to toggle fast/slow.\n");
     printf("Level: h = home retracted, t = top extended, +/- = one step, p = show\n");
     printf("       %d steps of %d ms over a %d ms stroke\n", LEVELS, STEP_MS, TRAVEL_MS);

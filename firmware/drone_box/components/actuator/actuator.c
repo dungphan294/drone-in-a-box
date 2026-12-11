@@ -8,8 +8,8 @@
 
 // Pin numbers and the carrier come from board_config.h; the LEDC enum choices
 // below stay here, because board_config.h must not include ESP-IDF headers.
-#define ACTUATOR_PIN_A         ((gpio_num_t)BOARD_ACTUATOR_PIN_A)   // to D2
-#define ACTUATOR_PIN_B         ((gpio_num_t)BOARD_ACTUATOR_PIN_B)   // to D3
+#define ACTUATOR_PIN_A         ((gpio_num_t)BOARD_ACTUATOR_PIN_A)   // to D3
+#define ACTUATOR_PIN_B         ((gpio_num_t)BOARD_ACTUATOR_PIN_B)   // to D2
 
 #define PWM_FREQ_HZ   BOARD_ACTUATOR_PWM_FREQ_HZ
 #define PWM_MODE      LEDC_LOW_SPEED_MODE   // the S3 has low-speed channels only

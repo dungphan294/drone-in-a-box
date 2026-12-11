@@ -21,8 +21,8 @@ Target: **ESP32-S3**, **ESP-IDF v6.0.2**.
 
 | ESP32-S3 | ZK-5AD | Notes |
 | --- | --- | --- |
-| GPIO4 | D2 | Motor 2 input A — "extend" |
-| GPIO5 | D3 | Motor 2 input B — "retract" |
+| GPIO5 | D3 | Motor 2 input A — "extend" |
+| GPIO4 | D2 | Motor 2 input B — "retract" |
 | GND | GND | Must be common, or nothing works |
 
 The ZK-5AD takes its motor supply separately. Its inputs read high at 2.2–6.0 V,
@@ -55,6 +55,28 @@ otherwise sit at rated current indefinitely, heating the windings and the
 driver for a holding torque this mechanism does not need. The shaft is
 therefore free to be turned by hand when the stepper is off.
 
+### Limit switches
+
+Three normally-closed switches, ported from
+[`../LimitSwitchMotor/LimitSwitchMotor.ino`](../LimitSwitchMotor/LimitSwitchMotor.ino).
+Each is wired **C → GND, NC → the GPIO**, with the internal pull-up.
+
+| ESP32-S3 | Switch | Stops |
+| --- | --- | --- |
+| GPIO9 | Retract | The actuator while it retracts (the sketch's "down" end) |
+| GPIO10 | Stepper CCW | The stepper while it turns counter-clockwise (the sketch's "forward") |
+| GPIO11 | Stepper CW | The stepper while it turns clockwise (the sketch's "backward") |
+
+Closed reads low; pressed reads high. NC is deliberate: a cut or unplugged wire
+reads as pressed, so a broken switch stops the motor instead of letting it run
+into the end of travel.
+
+> **Check the stepper mapping on the bench.** The sketch's "forward" walked the
+> phase table backwards, which is counter-clockwise here — but only if the coils
+> are wired as they were for the sketch. Press `w`, then hold the GPIO10 switch:
+> the stepper must stop. If it is the GPIO11 switch that stops it, swap
+> `BOARD_LIMIT_STEPPER_CCW_PIN` and `BOARD_LIMIT_STEPPER_CW_PIN`.
+
 ## Configuration
 
 Every pin, radio name and tunable timing lives in one header:
@@ -74,6 +96,8 @@ place to edit and the components keep documenting their own contracts.
 | `BOARD_ACTUATOR_PWM_FREQ_HZ`, `BOARD_ACTUATOR_PWM_BITS` | Carrier frequency and duty resolution |
 | `BOARD_STEPPER_IN1`…`IN4` | The four stepper driver inputs |
 | `BOARD_STEPPER_STEPS_PER_REV`, `BOARD_STEPPER_RPM` | Stepper nameplate and run speed; together they set the step interval |
+| `BOARD_LIMIT_RETRACT_PIN`, `BOARD_LIMIT_STEPPER_CCW_PIN`, `..._CW_PIN` | The three limit switches, named for the motion each stops |
+| `BOARD_LIMIT_POLL_MS` | How often they are read; bounds the overshoot past a switch |
 | `BOARD_PAIR_BUTTON_GPIO`, `..._DEBOUNCE_MS` | The BOOT button that gates pairing |
 | `BOARD_WIFI_AP_SSID`, `BOARD_WIFI_AP_PASSWORD` | The dock's own access point |
 | `BOARD_WIFI_AP_CHANNEL`, `BOARD_WIFI_AP_MAX_CONN` | SoftAP radio settings |
@@ -137,8 +161,8 @@ The default lives in [`sdkconfig.defaults`](sdkconfig.defaults).
 
 | Key | Action |
 | --- | --- |
-| `e` | Extend — PWM on GPIO4, GPIO5 low |
-| `r` | Retract — PWM on GPIO5, GPIO4 low |
+| `e` | Extend — PWM on GPIO5, GPIO4 low |
+| `r` | Retract — PWM on GPIO4, GPIO5 low |
 | `s` | Stop — both pins low (coast), **and the stepper off** |
 | `5`–`9` | Speed 50 %–90 % |
 | `0` | Full speed (100 %) |
@@ -151,8 +175,8 @@ The default lives in [`sdkconfig.defaults`](sdkconfig.defaults).
 | `w` | Stepper on, **counter-clockwise** |
 | `f` | Stepper **off** — stops and releases the coils |
 | `d` | Toggle decay mode (slow ⇄ fast) |
-| `A` | Diagnostic: hold GPIO4 at full scale, GPIO5 low |
-| `B` | Diagnostic: hold GPIO5 at full scale, GPIO4 low |
+| `A` | Diagnostic: hold GPIO5 at full scale, GPIO4 low |
+| `B` | Diagnostic: hold GPIO4 at full scale, GPIO5 low |
 
 Anything else is ignored, including CR and LF. Each accepted command echoes the
 duty LEDC actually holds, e.g. `Direction: e, speed: 100%  [A=256 B=0]`.
@@ -228,6 +252,42 @@ The dead-man switch covers both motors for the same reason it covers one: a
 browser tab closed mid-cycle leaves whichever motor is turning unwatched, so
 `session/`'s tick watches the stepper too and `controller_emergency_stop()`
 stops both. `/api/scan` likewise refuses while *either* motor runs.
+
+## Limit switches
+
+A pressed switch stops the motion it guards, and only that motion. Backing off
+is always allowed — it is how the switch gets released.
+
+| Switch | Stops | A start toward it says |
+| --- | --- | --- |
+| Retract | `r`, `h`, `-`, `B` (anything that retracts) | `Blocked: retract limit switch is pressed -- extend (e) to move off it` |
+| Stepper CCW | `w` | `Blocked: stepper-ccw limit switch is pressed -- turn the other way to move off it` |
+| Stepper CW | `c` | `Blocked: stepper-cw limit switch is pressed -- turn the other way to move off it` |
+
+Two layers, both in `controller`:
+
+**Refuse the start.** `refused_by_limit()` sits next to the interlock at the top
+of `controller_handle()`, so serial, HTTP and BLE are all covered. The motor
+never moves at all, rather than moving for one poll and being stopped.
+
+**Stop the run.** `limit_switch` polls the pins every `BOARD_LIMIT_POLL_MS` from
+an `esp_timer` and calls `on_limit()` on *every* poll in which a switch reads
+pressed. It is level-triggered, so a motor that gets started against a pressed
+switch anyway is stopped on the next poll. The callback takes the controller's
+lock, so a limit stop cannot interleave with a command arriving on another task.
+
+This replaces the sketch's GPIO interrupts. Stopping a motor takes a mutex,
+writes LEDC and prints, none of which belongs in an ISR, and an edge interrupt
+cannot see a switch that was already pressed when the motor started.
+
+**It re-establishes the level.** The retract switch *is* the retracted end of
+travel. If a move to that end (`h`) is in flight when it trips, the level
+settles at 0 — a real datum, not a dead-reckoned one. Any other move cut
+short by it leaves the level unknown.
+
+The state is in the status JSON as `limitRetract`, `limitCcw` and `limitCw`; the
+web page does not show it yet. Only the retract end has a switch on the actuator:
+extending has none, so it still relies on `t` overtravel and the stall floor.
 
 ## Web UI
 
@@ -463,6 +523,7 @@ components/
   command/               byte -> command, duty and clamp arithmetic
   actuator/              the two PWM pins, LEDC, decay modes
   stepper_motor/         the four stepper GPIOs, stepped by timer
+  limit_switch/          three NC limit switch inputs, polled by timer
   positioner/            dead-reckoned levels, non-blocking timed moves
   controller/            the one command path every client shares
   auth/                  request signing, canonical forms, replay window
@@ -505,8 +566,9 @@ property that makes them testable.
 | `command` | `command_parse()`, `command_energises_actuator/stepper()`, `speed_clamp()`, `speed_is_clamped()`, `speed_to_duty()`, `level_step_valid()`, `command_url_decode()` | `board_config` |
 | `actuator` | `actuator_init/set/hold_raw/set_slow_decay/slow_decay/is_driving`, duty, frequency and pin-name getters | `command`, `board_config`, LEDC, GPIO |
 | `stepper_motor` | `stepper_motor_init/start/stop/running/dir/dir_name/steps` | `board_config`, GPIO, `esp_timer` |
-| `positioner` | `positioner_init/complete/go_end/step/cancel/level/moving` | `actuator`, `board_config`, `esp_timer` |
-| `controller` | `controller_init/handle/status_json/emergency_stop/reveal_key` | `command`, `actuator`, `stepper_motor`, `positioner`, `secrets` |
+| `limit_switch` | `limit_switch_init/pressed/name` | `board_config`, GPIO, `esp_timer` |
+| `positioner` | `positioner_init/complete/go_end/step/cancel/limit_reached/level/moving` | `actuator`, `board_config`, `esp_timer` |
+| `controller` | `controller_init/handle/status_json/emergency_stop/reveal_key` | `command`, `actuator`, `stepper_motor`, `limit_switch`, `positioner`, `secrets` |
 | `auth` | `auth_init()`, `auth_canonical()`, `auth_canonical_blob()`, `auth_verify()`, `auth_verify_blob()`, `auth_nonce_acceptable()`, `auth_equal_ct()` | nothing |
 | `secrets` | `secrets_init/device_key/key_is_new/rotate_key`, nonce high-water, Wi-Fi get/set/clear, pairing window, `secrets_hmac_sha256()` | `auth`, `board_config`, NVS, mbedTLS |
 | `session` | `session_init()`, `session_touch()`, `session_any_live()` | `controller`, `actuator`, `stepper_motor`, `board_config`, `esp_timer` |

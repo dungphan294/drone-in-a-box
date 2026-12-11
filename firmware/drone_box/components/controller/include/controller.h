@@ -18,11 +18,11 @@
 // Buffer every caller of controller_status_json() must provide.
 //
 // The JSON carries two CONTROLLER_REPLY_MAX strings (levelText and event) on
-// top of about 210 bytes of keys and numbers, so a buffer sized by eye goes
+// top of about 270 bytes of keys and numbers, so a buffer sized by eye goes
 // from "comfortable" to "silently truncated" the moment a field is added --
 // and a truncated body fails JSON.parse() in the browser, which reads as the
 // dock having gone away. One constant, derived, so adding a field is safe.
-#define CONTROLLER_STATUS_JSON_MAX  (256 + 2 * CONTROLLER_REPLY_MAX)
+#define CONTROLLER_STATUS_JSON_MAX  (320 + 2 * CONTROLLER_REPLY_MAX)
 
 void controller_init(void);
 
