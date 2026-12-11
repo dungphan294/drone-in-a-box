@@ -22,7 +22,7 @@
 #define IN2 16
 #define IN3 17
 #define IN4 18
-#define STEPPER_SPEED 200        // 0-255 (0 = no movement, 255 = fastest)
+#define STEPPER_SPEED 250        // 0-255 (0 = no movement, 255 = fastest)
 #define SLOWEST_DELAY_US 20000
 #define FASTEST_DELAY_US 1500
 
