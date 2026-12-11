@@ -22,15 +22,17 @@
 // ===========================================================================
 // Actuator: ZK-5AD driver outputs
 // ===========================================================================
-// Wiring: BOARD_ACTUATOR_PIN_A -> driver D2, BOARD_ACTUATOR_PIN_B -> driver D3,
-// ESP32 GND -> driver GND. Both pins are driven by LEDC; which direction is
+// Wiring: BOARD_ACTUATOR_PIN_A -> driver D3, BOARD_ACTUATOR_PIN_B -> driver D2,
+// ESP32 GND -> driver GND. (A is "extend", B is "retract"; the wires are the
+// same as they always were, but the mechanism turned out to be built the other
+// way round, so the two pin numbers below were swapped rather than the wires.) Both pins are driven by LEDC; which direction is
 // "extend" is decided by which one carries the duty, in actuator.c.
 //
 // TODO: GPIO4/5 are ADC1_CH3/CH4. Wi-Fi owns ADC2 on the S3, so ADC1 is the
 // only ADC left for actuator position feedback -- move these to GPIO38+ once
 // the potentiometer goes in, and re-check them against the DevKitC pinout.
-#define BOARD_ACTUATOR_PIN_A       4
-#define BOARD_ACTUATOR_PIN_B       5
+#define BOARD_ACTUATOR_PIN_A       5
+#define BOARD_ACTUATOR_PIN_B       4
 
 // Above hearing, so the actuator does not whine. Raising this past ~40 kHz
 // starts to cost duty resolution at BOARD_ACTUATOR_PWM_BITS.
@@ -68,10 +70,45 @@
 
 // Rotation speed while the stepper is on. Together with the line above this
 // sets the step interval (60 s / steps / rpm), so raising either shortens the
-// timer period: at 200 and 100 that is 3000 us, which is comfortable. Push it
+// timer period: at 200 and 250 that is 1200 us (it was 3000 us at 100 rpm;
+// ../StepperMotorTest.ino ran at 100). Push it
 // far enough and the motor loses torque and then skips steps -- there is no
 // feedback to notice, so increase it only against a motor you can watch.
-#define BOARD_STEPPER_RPM            100
+#define BOARD_STEPPER_RPM            200
+
+// ===========================================================================
+// Limit switches
+// ===========================================================================
+// Three normally-closed switches, each wired C -> GND and NC -> the GPIO below,
+// with the ESP32's internal pull-up on the pin. Closed (not at the end) reads
+// LOW; pressed reads HIGH. NC on purpose: a cut or unplugged wire reads the
+// same as a pressed switch, so a broken switch stops the motor instead of
+// letting it run into the end of its travel.
+//
+// Each is named for the motion it stops, not for where it sits, because that
+// is the one thing the firmware has to get right:
+//
+//   RETRACT  stops the actuator while it retracts -- the "down" end in
+//            ../LimitSwitchMotor.ino, which is the motion on GPIO4 (D2).
+//            Extending away from it is always allowed.
+//   STEPPER_CCW / STEPPER_CW  stop the stepper while it turns that way.
+//            ../LimitSwitchMotor.ino called these "forward" and "backward";
+//            forward walked the phase table backwards, which is
+//            counter-clockwise in stepper_motor.h. That holds only if the coils
+//            are wired as they were for that sketch -- check it on the bench
+//            before trusting it (press 'w', hold the CCW switch).
+//
+// GPIO9-11 are free on the DevKitC and clear of the flash/PSRAM and USB pins.
+// GPIO9/10 are ADC1 channels; that only matters if position feedback goes in.
+#define BOARD_LIMIT_RETRACT_PIN      9
+#define BOARD_LIMIT_STEPPER_CCW_PIN  10
+#define BOARD_LIMIT_STEPPER_CW_PIN   11
+
+// How often the switches are read. This bounds how far a motor runs past a
+// switch: at 5 ms the stepper (1.2 ms/step at 250 rpm) overshoots by about
+// four steps. Raise it only if the polling shows up in profiling -- it is three
+// GPIO reads.
+#define BOARD_LIMIT_POLL_MS          5
 
 // ===========================================================================
 // Pairing button

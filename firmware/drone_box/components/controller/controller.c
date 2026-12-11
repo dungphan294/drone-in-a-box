@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "command.h"
+#include "limit_switch.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "secrets.h"
@@ -58,6 +59,84 @@ static void describe_level(char *out, size_t n)
     else                             snprintf(out, n, "Level: %d/%d", level, LEVELS);
 }
 
+// True when the actuator is being driven in the retract direction. A raw hold
+// of pin B reads direction 's' (see actuator_hold_raw), so the duties settle
+// it: B is the retract input, and only a raw hold leaves it above A at 's'.
+static bool actuator_retracting(void)
+{
+    const char d = actuator_direction();
+    return d == 'r' || (d == 's' && actuator_duty_b() > actuator_duty_a());
+}
+
+// Is the motion this switch guards under way right now?
+static bool limit_motion_active(limit_id_t which)
+{
+    switch (which) {
+    case LIMIT_RETRACT:     return actuator_retracting();
+    case LIMIT_STEPPER_CCW: return stepper_motor_running() && stepper_motor_dir() == STEPPER_CCW;
+    case LIMIT_STEPPER_CW:  return stepper_motor_running() && stepper_motor_dir() == STEPPER_CW;
+    default:                return false;
+    }
+}
+
+// Runs in the esp_timer task on every poll in which a switch reads pressed --
+// see limit_switch_cb_t. A pressed switch is the normal resting state at the
+// end of travel, so the common case must cost nothing: the unlocked check
+// bails out when the guarded motion is not under way, and is repeated under
+// the lock before acting because a command may have changed that between.
+static void on_limit(limit_id_t which)
+{
+    if (!limit_motion_active(which)) {
+        return;
+    }
+    LOCK();
+    if (limit_motion_active(which)) {
+        char text[CONTROLLER_REPLY_MAX];
+        if (which == LIMIT_RETRACT) {
+            positioner_limit_reached();
+            actuator_set('s', actuator_speed_pct());
+            snprintf(text, sizeof(text), "Limit: retract switch pressed -- actuator stopped");
+        } else {
+            stepper_motor_stop();
+            snprintf(text, sizeof(text), "Limit: %s switch pressed -- stepper stopped",
+                     limit_switch_name(which));
+        }
+        note(text);
+        printf("%s\n", text);
+        fflush(stdout);
+    }
+    UNLOCK();
+}
+
+// A start toward a pressed switch is refused up front, so the motor never
+// moves at all rather than moving for one poll and being stopped. The poll in
+// on_limit() is the backstop for anything that gets past this.
+static bool refused_by_limit(command_t cmd, char *reply, size_t reply_len)
+{
+    limit_id_t which;
+    switch (cmd.kind) {
+    case CMD_DIRECTION:  if (cmd.value != 'r') return false; which = LIMIT_RETRACT; break;
+    case CMD_LEVEL_END:  if (cmd.value != 'h') return false; which = LIMIT_RETRACT; break;
+    case CMD_LEVEL_STEP: if (cmd.value >= 0)   return false; which = LIMIT_RETRACT; break;
+    case CMD_RAW_HOLD:   if (cmd.value != 'B') return false; which = LIMIT_RETRACT; break;
+    case CMD_STEPPER:
+        if      (cmd.value == 'c') which = LIMIT_STEPPER_CW;
+        else if (cmd.value == 'w') which = LIMIT_STEPPER_CCW;
+        else return false;
+        break;
+    default:
+        return false;
+    }
+    if (!limit_switch_pressed(which)) {
+        return false;
+    }
+    snprintf(reply, reply_len, "Blocked: %s limit switch is pressed -- %s",
+             limit_switch_name(which),
+             which == LIMIT_RETRACT ? "extend (e) to move off it"
+                                   : "turn the other way to move off it");
+    return true;
+}
+
 // Runs in the esp_timer task when a timed move is due to finish.
 static void on_move_due(void)
 {
@@ -79,6 +158,7 @@ void controller_init(void)
     actuator_init();                        // actuator off before anything can command it
     stepper_motor_init();                   // and the stepper's coils released
     positioner_init(on_move_due);
+    limit_switch_init(on_limit);            // last: the callback needs everything above
 }
 
 static bool handle_locked(uint8_t c, char *reply, size_t reply_len);
@@ -108,6 +188,14 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
     // CMD_STEPPER case below, which has to say *which* motor is in the way.
     if (command_energises_actuator(cmd) && stepper_motor_running()) {
         snprintf(reply, reply_len, "Stepper is running -- press f to stop it first");
+        note(reply);
+        return true;
+    }
+
+    // The limit switches: refuse a start toward one that is already pressed.
+    // Only the direction into the switch is refused -- backing off is how it
+    // gets released -- and 's' is never touched.
+    if (refused_by_limit(cmd, reply, reply_len)) {
         note(reply);
         return true;
     }
@@ -287,6 +375,7 @@ void controller_status_json(char *out, size_t out_len)
              "\"level\":%d,\"levels\":%d,\"moving\":%s,\"slowDecay\":%s,"
              "\"stepper\":%s,\"stepperDir\":\"%s\",\"stepperRpm\":%d,"
              "\"stepperSteps\":%llu,"
+             "\"limitRetract\":%s,\"limitCcw\":%s,\"limitCw\":%s,"
              "\"levelText\":\"%s\",\"event\":\"%s\"}",
              actuator_direction(), actuator_speed_pct(),
              (unsigned long)actuator_duty_a(), (unsigned long)actuator_duty_b(),
@@ -296,6 +385,9 @@ void controller_status_json(char *out, size_t out_len)
              stepper_motor_running() ? "true" : "false",
              stepper_motor_dir() == STEPPER_CW ? "cw" : "ccw",
              STEPPER_RPM, (unsigned long long)stepper_motor_steps(),
+             limit_switch_pressed(LIMIT_RETRACT)     ? "true" : "false",
+             limit_switch_pressed(LIMIT_STEPPER_CCW) ? "true" : "false",
+             limit_switch_pressed(LIMIT_STEPPER_CW)  ? "true" : "false",
              level_text, s_last_event);
     UNLOCK();
 }

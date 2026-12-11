@@ -59,5 +59,11 @@ pos_result_t positioner_step(int step, int *from, int *to);
 // jog, because dead reckoning no longer holds once the actuator is driven by hand.
 void positioner_cancel(void);
 
+// The retract limit switch has stopped the actuator. Ends the move in flight
+// without waiting for its timer: a move to the retracted end settles at level
+// 0 (the switch *is* that end, so this re-establishes the datum), any
+// other move leaves the level unknown. The caller stops the actuator.
+void positioner_limit_reached(void);
+
 int  positioner_level(void);
 bool positioner_moving(void);

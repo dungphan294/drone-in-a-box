@@ -87,5 +87,20 @@ void positioner_cancel(void)
     s_moving       = false;
 }
 
+void positioner_limit_reached(void)
+{
+    if (!s_moving) {
+        return;                             // a manual jog: cancel already made the level unknown
+    }
+    esp_timer_stop(s_timer);                // the timer would otherwise "finish" the move later
+    // The switch is the physical retracted end, so a move aimed there has
+    // arrived and the level is now known exactly -- better than dead
+    // reckoning ever gets. Any other move was cut short by it, so how far it
+    // got is not known.
+    s_level        = (s_target_level == 0) ? 0 : LEVEL_UNKNOWN;
+    s_target_level = LEVEL_UNKNOWN;
+    s_moving       = false;
+}
+
 int  positioner_level(void)  { return s_level; }
 bool positioner_moving(void) { return s_moving; }
