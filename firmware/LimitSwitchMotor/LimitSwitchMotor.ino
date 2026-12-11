@@ -1,6 +1,7 @@
 // ESP32-S3: Linear actuator (BTS7960) + Stepper (L298N), independent
 // Limit switch 1: C -> GND, NC -> GPIO9  (stops actuator when moving down)
 // Limit switch 2: C -> GND, NC -> GPIO10 (stops stepper when moving forward)
+// Limit switch 3: C -> GND, NC -> GPIO11 (stops stepper when moving backward)
 // Serial Monitor 115200:
 //   U = actuator up, D = actuator down
 //   F = stepper forward, B = stepper backward
@@ -15,12 +16,13 @@
 #define ACTUATOR_SPEED 200       // 0-255
 
 // ---------- Stepper (L298N) ----------
-#define STEPPER_LIMIT_PIN 10
+#define STEPPER_FWD_LIMIT_PIN 10
+#define STEPPER_BWD_LIMIT_PIN 11
 #define IN1 15
 #define IN2 16
 #define IN3 17
 #define IN4 18
-#define STEPPER_SPEED 30        // 0-255 (0 = no movement, 255 = fastest)
+#define STEPPER_SPEED 200        // 0-255 (0 = no movement, 255 = fastest)
 #define SLOWEST_DELAY_US 20000
 #define FASTEST_DELAY_US 1500
 
@@ -37,7 +39,8 @@ int stepperDir = 0;
 int stepIndex = 0;
 unsigned long stepDelayUs;
 unsigned long lastStepTime = 0;
-volatile bool stepperLimitHit = false;
+volatile bool fwdLimitHit = false;
+volatile bool bwdLimitHit = false;
 
 const uint8_t stepSeq[4][4] = {
   {1, 0, 1, 0},
@@ -46,13 +49,9 @@ const uint8_t stepSeq[4][4] = {
   {1, 0, 0, 1}
 };
 
-void IRAM_ATTR onLimit() {
-  limitHit = true;
-}
-
-void IRAM_ATTR onStepperLimit() {
-  stepperLimitHit = true;
-}
+void IRAM_ATTR onLimit()        { limitHit = true; }
+void IRAM_ATTR onFwdLimit()     { fwdLimitHit = true; }
+void IRAM_ATTR onBwdLimit()     { bwdLimitHit = true; }
 
 // ---------- Actuator functions ----------
 void actuatorStop() {
@@ -98,17 +97,22 @@ void stepperOff() {
 
 void stepperForward() {
   if (STEPPER_SPEED == 0) return;
-  if (digitalRead(STEPPER_LIMIT_PIN) == HIGH) {
-    Serial.println("Blocked: stepper switch is pressed");
+  if (digitalRead(STEPPER_FWD_LIMIT_PIN) == HIGH) {
+    Serial.println("Blocked: forward switch is pressed");
     return;
   }
-  stepperLimitHit = false;
+  fwdLimitHit = false;
   stepperDir = STEPPER_FORWARD;
   Serial.println("Stepper FORWARD");
 }
 
 void stepperBackward() {
   if (STEPPER_SPEED == 0) return;
+  if (digitalRead(STEPPER_BWD_LIMIT_PIN) == HIGH) {
+    Serial.println("Blocked: backward switch is pressed");
+    return;
+  }
+  bwdLimitHit = false;
   stepperDir = STEPPER_BACKWARD;
   Serial.println("Stepper BACKWARD");
 }
@@ -130,8 +134,11 @@ void setup() {
   pinMode(IN4, OUTPUT);
   stepperOff();
   stepDelayUs = map(STEPPER_SPEED, 1, 255, SLOWEST_DELAY_US, FASTEST_DELAY_US);
-  pinMode(STEPPER_LIMIT_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(STEPPER_LIMIT_PIN), onStepperLimit, RISING);
+
+  pinMode(STEPPER_FWD_LIMIT_PIN, INPUT_PULLUP);
+  pinMode(STEPPER_BWD_LIMIT_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(STEPPER_FWD_LIMIT_PIN), onFwdLimit, RISING);
+  attachInterrupt(digitalPinToInterrupt(STEPPER_BWD_LIMIT_PIN), onBwdLimit, RISING);
 
   Serial.println("Ready: U/D = actuator, F/B = stepper, S = stop all");
 }
@@ -144,12 +151,19 @@ void loop() {
   }
   limitHit = false;
 
-  // ----- Stepper: stop when moving forward and switch 2 pressed -----
-  if (stepperDir == STEPPER_FORWARD && (stepperLimitHit || digitalRead(STEPPER_LIMIT_PIN) == HIGH)) {
+  // ----- Stepper: stop at forward end (switch 2) -----
+  if (stepperDir == STEPPER_FORWARD && (fwdLimitHit || digitalRead(STEPPER_FWD_LIMIT_PIN) == HIGH)) {
     stepperOff();
-    Serial.println(">>> Stepper switch pressed - stepper STOPPED");
+    Serial.println(">>> Forward switch pressed - stepper STOPPED");
   }
-  stepperLimitHit = false;
+  fwdLimitHit = false;
+
+  // ----- Stepper: stop at backward end (switch 3) -----
+  if (stepperDir == STEPPER_BACKWARD && (bwdLimitHit || digitalRead(STEPPER_BWD_LIMIT_PIN) == HIGH)) {
+    stepperOff();
+    Serial.println(">>> Backward switch pressed - stepper STOPPED");
+  }
+  bwdLimitHit = false;
 
   // ----- Stepper: take a step when it's time -----
   if (stepperDir != 0 && micros() - lastStepTime >= stepDelayUs) {
