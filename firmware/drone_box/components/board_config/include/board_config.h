@@ -70,7 +70,7 @@
 
 // Rotation speed while the stepper is on. Together with the line above this
 // sets the step interval (60 s / steps / rpm), so raising either shortens the
-// timer period: at 200 and 250 that is 1200 us (it was 3000 us at 100 rpm;
+// timer period: at 200 and 200 that is 1500 us (it was 3000 us at 100 rpm;
 // ../StepperMotorTest.ino ran at 100). Push it
 // far enough and the motor loses torque and then skips steps -- there is no
 // feedback to notice, so increase it only against a motor you can watch.
@@ -105,8 +105,8 @@
 #define BOARD_LIMIT_STEPPER_CW_PIN   11
 
 // How often the switches are read. This bounds how far a motor runs past a
-// switch: at 5 ms the stepper (1.2 ms/step at 250 rpm) overshoots by about
-// four steps. Raise it only if the polling shows up in profiling -- it is three
+// switch: at 5 ms the stepper (1.5 ms/step at 200 rpm) overshoots by about
+// three steps. Raise it only if the polling shows up in profiling -- it is three
 // GPIO reads.
 #define BOARD_LIMIT_POLL_MS          5
 
