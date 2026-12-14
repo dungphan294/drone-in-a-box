@@ -188,3 +188,27 @@ uint32_t speed_to_duty(int pct);
 // Decodes %XX escapes and '+' as space, per application/x-www-form-urlencoded.
 // Writes at most out_len-1 characters plus a NUL. Returns the decoded length.
 size_t command_url_decode(const char *in, char *out, size_t out_len);
+
+// ---------------------------------------------------------------------------
+// BLE long reads (spec 005)
+//
+// NimBLE calls a characteristic's access callback once per ATT Read or Read
+// Blob, with the offset, and strips `offset` bytes from what the callback
+// appended. So the callback always appends the whole value; these rules pick
+// which whole value.
+// ---------------------------------------------------------------------------
+typedef enum {
+    BLE_PAIR_REFUSE,        // window shut, or a Read Blob from another connection
+    BLE_PAIR_HANDOVER,      // serve the key and close the window
+    BLE_PAIR_CONTINUE,      // the rest of a key read this connection started
+} ble_pair_read_t;
+
+// One-shot per long read, not per ATT request: a 32-byte key at the default
+// MTU (23) is a Read plus a Read Blob, and closing the window on the first
+// would refuse the second.
+ble_pair_read_t ble_pairing_read(uint16_t offset, bool window_open, bool conn_got_key);
+
+// True: render the status JSON now (a new read, or nothing kept for this
+// connection). False: serve this connection's snapshot, so every packet of
+// one long read comes from the same moment.
+bool ble_status_render_fresh(uint16_t offset, bool have_snapshot);

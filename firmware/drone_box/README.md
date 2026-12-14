@@ -486,8 +486,13 @@ means writing a client, not reinterpreting what `e` means.
 
 ## BLE pairing and provisioning
 
-The dock advertises as **`dock-xxxx`** (last two bytes of its BLE address) with
-one custom GATT service:
+The dock advertises the service UUID `…5e01` in its advert and its name,
+**`dock-xxxx`** (last two bytes of its BLE address), in the scan response:
+both together are 32 bytes, one more than an advert holds, and putting them in
+one packet left the dock advertising with neither (spec 005). It keeps
+advertising while a second connection is free, and keeps bonds in NVS, so a
+paired phone reconnects after a reboot with no prompt. A phone that forgot the
+dock can pair again: the old bond is replaced. It has one custom GATT service:
 
 | Characteristic | Access | Payload |
 | --- | --- | --- |
@@ -512,15 +517,20 @@ The payload is signed as **bytes, not as a C string**: Wi-Fi credentials are
 leave the password unprotected — an attacker could swap it for a network they
 control. Covered by host tests A13–A15.
 
-A command write is answered by a **notify on the status characteristic**, so the
-app sees the result immediately rather than polling. An authorised write also
+A command write is answered by a **notify on the status characteristic** to
+every subscribed connection. The notify is cut to MTU − 3 bytes, so the app
+reads status instead. A status read longer than one packet is served from one
+snapshot taken at offset 0, so its packets never mix two moments. The app's
+heartbeat, a signed `0x00`, is accepted and printed nowhere. An authorised write also
 pets the dead-man, so `session/` covers BLE identically to Wi-Fi: lose the
 link mid-move and the actuator stops.
 
 **Pairing is opened from the serial console with `P`, never remotely.** Opening
 it over the network would let an attacker create their own way in. The window
 is 60 s and **closes on the first successful read** — the app needs the key once,
-and leaving it open afterwards widens the hole for nothing.
+and leaving it open afterwards widens the hole for nothing. "One read" is one
+long read: at the default MTU the 32 bytes take a Read and a Read Blob, and the
+blob is served to the same connection only.
 
 Provisioning over BLE solves a chicken-and-egg problem: handing over
 credentials for a network the dock has not joined yet. BLE needs no network,
@@ -648,7 +658,7 @@ property that makes them testable.
 | `session` | `session_init()`, `session_touch()`, `session_any_live()` | `controller`, `actuator`, `stepper_motor`, `board_config`, `esp_timer` |
 | `serial_io` | `serial_io_init/read_byte/read_line/transport_name` | UART, USB-Serial-JTAG |
 | `wifi_link` | `wifi_link_start/reprovision/station_joined/station_ip/scan/auth_name` | `secrets`, `board_config`, `esp_wifi`, `esp_netif` |
-| `ble_link` | `ble_link_start/open_pairing/close_pairing/pairing_open` | `auth`, `controller`, `secrets`, `session`, `wifi_link`, `board_config`, NimBLE (`bt`) |
+| `ble_link` | `ble_link_start/open_pairing/close_pairing/pairing_open` | `auth`, `command`, `controller`, `secrets`, `session`, `wifi_link`, `board_config`, NimBLE (`bt`) |
 | `pair_button` | `pair_button_start()` | `secrets`, `board_config`, GPIO, `esp_timer` |
 | `webserver` | `webserver_start()` | `auth`, `command`, `controller`, `actuator`, `stepper_motor`, `secrets`, `session`, `wifi_link`, `esp_http_server`, mbedTLS |
 | `main` | `app_main()` | all of them |
@@ -818,6 +828,8 @@ the CMake file fails with a clear message if it is not.
 | U32 | `test_blanking_ignores_low_start` | Low current inside the blanking time does not count |
 | U33 | `test_short_dip_or_mid_current_is_not_roof_up` | A dip shorter than the settle time, or current between the thresholds, is not roof up |
 | U34 | `test_fault_level_is_a_fault_at_any_time` | IS at the fault level is a fault, even during blanking |
+| U35 | `test_pairing_key_read_survives_a_read_blob` | **The key's Read Blob at MTU 23 is served to the connection that opened the read**, and to nobody else |
+| U36 | `test_status_long_read_serves_one_snapshot` | A status read renders at offset 0; its blobs serve that snapshot. `0x00` (the heartbeat) is ignored |
 | U19 | `test_the_two_sides_never_overlap` | `c` and `w` are the stepper's energising commands, `f` is not, and over all 256 bytes no command is on both sides |
 
 ### `auth` suite — request authorisation (spec FR1, FR2)
@@ -1027,7 +1039,7 @@ reads high; an unplugged NC wire reads the same.
 
 | ID | Purpose | Input | Expected output | Expected behaviour |
 | --- | --- | --- | --- | --- |
-| B01 | Advertising | boot, scan with a BLE app | `dock-xxxx` visible | Service UUID `…5e01` present |
+| B01 | Advertising | boot, scan with a BLE app | `dock-xxxx` visible, no `advertising failed` in the log | Service UUID `…5e01` in the advert, name in the scan response; a scan filtered by the service finds it |
 | B02 | Key read refused when closed | read pairing characteristic without `P` | `key read refused -- pairing window is closed` | Read denied |
 | B03 | Pairing window opens | press `P` | `*** BLE PAIRING OPEN for 60 s ***` | Window announced loudly |
 | B04 | Key handover | bond, then read the pairing characteristic | 32 bytes returned, `pairing closed (key handed over)` | Matches what `K` prints |
@@ -1044,6 +1056,11 @@ reads high; an unplugged NC wire reads the same.
 | B15 | BLE replay refused | write the same signed frame twice | Second refused | Shared nonce window with HTTP |
 | B16 | Status notifies on command | subscribe to `…5e05`, send B13 | Notification with fresh JSON | No polling needed |
 | B17 | **Dead-man covers BLE** | signed extend, then disconnect | Stops ~1.5 s later | `session/` is transport-agnostic |
+| B19 | **Bond survives a reboot** | bond and read status; power-cycle the dock; reconnect | Status read, no pairing prompt | Bonds in NVS (spec 005) |
+| B20 | **Forgotten phone pairs again** | forget the dock on the phone, `P`, pair again | `known phone is pairing again -- old bond replaced` | No erase needed |
+| B21 | Key read at MTU 23 | `P`, read the key before any MTU exchange | All 32 bytes | The Read Blob is served to the same connection |
+| B22 | Second connection | connect one central, scan with another | Dock still listed; `connected (2 of 2)` | Advertising restarts after a connect |
+| B23 | Quiet heartbeat | the app connected, idle | No `ignored byte 0x00` lines | Dead-man still petted (B17 still passes) |
 | B18 | Control with Wi-Fi off | forget network, power the AP down in menuconfig or move out of range | BLE control still works | Phase 4 goal |
 
 ### Pairing and setup UI

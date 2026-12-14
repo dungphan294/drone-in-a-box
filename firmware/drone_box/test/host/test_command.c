@@ -447,6 +447,30 @@ static void test_fault_level_is_a_fault_at_any_time(void)
     TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE,  roof_up_detector_feed(&d, 32, 0, 1999, &P));
 }
 
+// U35 (spec 005): the key read is one-shot per long read. At MTU 23 the
+// 32-byte key is a Read plus a Read Blob; the blob must not be refused.
+static void test_pairing_key_read_survives_a_read_blob(void)
+{
+    TEST_ASSERT_EQUAL_INT(BLE_PAIR_HANDOVER, ble_pairing_read(0, true, false));
+    // The handover closed the window; the same connection continues.
+    TEST_ASSERT_EQUAL_INT(BLE_PAIR_CONTINUE, ble_pairing_read(22, false, true));
+    // Nobody else gets it: not a fresh read, not a blob on another connection.
+    TEST_ASSERT_EQUAL_INT(BLE_PAIR_REFUSE, ble_pairing_read(0, false, true));
+    TEST_ASSERT_EQUAL_INT(BLE_PAIR_REFUSE, ble_pairing_read(22, false, false));
+    TEST_ASSERT_EQUAL_INT(BLE_PAIR_REFUSE, ble_pairing_read(22, true, false));
+}
+
+// U36 (spec 005): one status read is one moment. And the app's heartbeat
+// byte, 0x00, is still a command the controller ignores.
+static void test_status_long_read_serves_one_snapshot(void)
+{
+    TEST_ASSERT_TRUE(ble_status_render_fresh(0, true));      // each new read renders
+    TEST_ASSERT_TRUE(ble_status_render_fresh(0, false));
+    TEST_ASSERT_FALSE(ble_status_render_fresh(255, true));   // its blobs do not
+    TEST_ASSERT_TRUE(ble_status_render_fresh(255, false));   // nothing kept: render
+    TEST_ASSERT_EQUAL_INT(CMD_IGNORE, command_parse(0x00).kind);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -489,6 +513,8 @@ int main(void)
     RUN_TEST(test_blanking_ignores_low_start);
     RUN_TEST(test_short_dip_or_mid_current_is_not_roof_up);
     RUN_TEST(test_fault_level_is_a_fault_at_any_time);
+    RUN_TEST(test_pairing_key_read_survives_a_read_blob);
+    RUN_TEST(test_status_long_read_serves_one_snapshot);
 
     return UNITY_END();
 }

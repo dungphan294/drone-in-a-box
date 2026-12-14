@@ -238,3 +238,16 @@ size_t command_url_decode(const char *in, char *out, size_t out_len)
     out[w] = '\0';
     return w;
 }
+
+ble_pair_read_t ble_pairing_read(uint16_t offset, bool window_open, bool conn_got_key)
+{
+    if (offset == 0) {
+        return window_open ? BLE_PAIR_HANDOVER : BLE_PAIR_REFUSE;
+    }
+    return conn_got_key ? BLE_PAIR_CONTINUE : BLE_PAIR_REFUSE;
+}
+
+bool ble_status_render_fresh(uint16_t offset, bool have_snapshot)
+{
+    return offset == 0 || !have_snapshot;
+}

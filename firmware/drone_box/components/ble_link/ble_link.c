@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "sdkconfig.h"
 #include "esp_timer.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
@@ -12,6 +13,7 @@
 #include "controller.h"
 #include "secrets.h"
 #include "board_config.h"
+#include "command.h"
 #include "session.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
@@ -40,10 +42,68 @@ static const ble_uuid128_t UUID_STATUS    = UUID128(0x05);
 // device key through the pairing window can produce the signature.
 #define BLE_WRITE_HEADER  (8 + AUTH_SIG_LEN)
 
-static uint8_t  s_addr_type;
-static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
-static uint16_t s_status_handle;
-static char    s_name[20];
+// The advert and its scan response are 31 bytes each (spec 005, FR-1). All
+// three fields in one packet came to 32, so NimBLE refused them and the dock
+// advertised with no name and no service: a scan filtered by service, as the
+// app's is, found nothing. The UUID goes in the advert -- what scan filters
+// match -- and the name in the scan response.
+#define NAME_LEN  (sizeof(BOARD_BLE_NAME_PREFIX) - 1 + 5)    // "-xxxx"
+#define ADV_LEN   (3 + 2 + 16)                              // flags + 128-bit UUID list
+#define RSP_LEN   (2 + NAME_LEN)                            // complete local name
+_Static_assert(ADV_LEN <= BLE_HS_ADV_MAX_SZ, "advert over 31 bytes");
+_Static_assert(RSP_LEN <= BLE_HS_ADV_MAX_SZ,
+               "scan response over 31 bytes: shorten BOARD_BLE_NAME_PREFIX");
+
+#define MAX_CONNS  CONFIG_BT_NIMBLE_MAX_CONNECTIONS
+
+// One per connection. Everything here is touched only from the NimBLE host
+// task (GAP events and GATT callbacks both run there), so there is no lock.
+typedef struct {
+    bool     in_use;
+    uint16_t conn;
+    bool     notify;        // subscribed to status
+    bool     got_key;       // made the offset-0 pairing read: may read the rest
+    uint16_t snap_len;      // 0: no snapshot yet
+    char     snap[CONTROLLER_STATUS_JSON_MAX];
+} conn_slot_t;
+
+static uint8_t     s_addr_type;
+static uint16_t    s_status_handle;
+static char        s_name[NAME_LEN + 1];
+static conn_slot_t s_slots[MAX_CONNS];
+static char        s_scratch[CONTROLLER_STATUS_JSON_MAX];   // off the host-task stack
+
+static conn_slot_t *slot_of(uint16_t conn)
+{
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (s_slots[i].in_use && s_slots[i].conn == conn) {
+            return &s_slots[i];
+        }
+    }
+    return NULL;
+}
+
+static conn_slot_t *slot_take(uint16_t conn)
+{
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (!s_slots[i].in_use) {
+            memset(&s_slots[i], 0, sizeof(s_slots[i]));
+            s_slots[i].in_use = true;
+            s_slots[i].conn   = conn;
+            return &s_slots[i];
+        }
+    }
+    return NULL;
+}
+
+static int connections(void)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        n += s_slots[i].in_use ? 1 : 0;
+    }
+    return n;
+}
 
 static void say(const char *what)
 {
@@ -62,18 +122,28 @@ bool ble_link_pairing_open(void)             { return secrets_pairing_open(); }
 // ---------------------------------------------------------------------------
 // GATT
 // ---------------------------------------------------------------------------
-static int on_pairing_read(struct ble_gatt_access_ctxt *ctxt)
+static int on_pairing_read(uint16_t conn, struct ble_gatt_access_ctxt *ctxt)
 {
-    if (!secrets_pairing_open()) {
+    conn_slot_t *slot = slot_of(conn);
+    const ble_pair_read_t r = ble_pairing_read(ctxt->offset, secrets_pairing_open(),
+                                               slot != NULL && slot->got_key);
+    if (r == BLE_PAIR_REFUSE) {
         say("key read refused -- pairing window is closed");
         return BLE_ATT_ERR_READ_NOT_PERMITTED;
     }
+    // The whole key every time: NimBLE strips the offset itself.
     if (os_mbuf_append(ctxt->om, secrets_device_key(), AUTH_KEY_LEN) != 0) {
         return BLE_ATT_ERR_INSUFFICIENT_RES;
     }
-    // One-shot: the app only ever needs it once, and leaving the window open
-    // after a successful handover widens the hole for no benefit.
-    secrets_note_key_handover("BLE");
+    if (r == BLE_PAIR_HANDOVER) {
+        // One-shot: the app only ever needs it once, and leaving the window
+        // open after a handover widens the hole for no benefit. Only this
+        // connection may read the rest of it (a Read Blob at a small MTU).
+        if (slot != NULL) {
+            slot->got_key = true;
+        }
+        secrets_note_key_handover("BLE");
+    }
     return 0;
 }
 
@@ -110,16 +180,25 @@ static int unwrap_signed(struct ble_gatt_access_ctxt *ctxt, const char *path,
     return 0;
 }
 
+// To every connection subscribed to status, and only those.
 static void notify_status(void)
 {
-    if (s_conn == BLE_HS_CONN_HANDLE_NONE || s_status_handle == 0) {
+    if (s_status_handle == 0) {
         return;
     }
-    char json[CONTROLLER_STATUS_JSON_MAX];
-    controller_status_json(json, sizeof(json));
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(json, strlen(json));
-    if (om != NULL) {
-        ble_gatts_notify_custom(s_conn, s_status_handle, om);
+    bool rendered = false;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (!s_slots[i].in_use || !s_slots[i].notify) {
+            continue;
+        }
+        if (!rendered) {
+            controller_status_json(s_scratch, sizeof(s_scratch));
+            rendered = true;
+        }
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(s_scratch, strlen(s_scratch));
+        if (om != NULL) {
+            ble_gatts_notify_custom(s_slots[i].conn, s_status_handle, om);
+        }
     }
 }
 
@@ -141,7 +220,9 @@ static int on_command_write(struct ble_gatt_access_ctxt *ctxt)
     char reply[CONTROLLER_REPLY_MAX];
     if (controller_handle(payload[0], reply, sizeof(reply))) {
         printf("BLE:   %c -> %s\n", payload[0], reply);
-    } else {
+    } else if (payload[0] != 0x00) {
+        // 0x00 is the app's heartbeat, 2.5 times a second: it pets the
+        // dead-man (above) and says nothing, or it would drown the console.
         printf("BLE:   ignored byte 0x%02x\n", payload[0]);
     }
     fflush(stdout);
@@ -149,11 +230,23 @@ static int on_command_write(struct ble_gatt_access_ctxt *ctxt)
     return 0;
 }
 
-static int on_status_read(struct ble_gatt_access_ctxt *ctxt)
+// The JSON is longer than one packet, so a read is a Read and Read Blobs.
+// Rendering on each would splice two moments into one read; instead the
+// offset-0 read renders into this connection's snapshot and the blobs serve it.
+static int on_status_read(uint16_t conn, struct ble_gatt_access_ctxt *ctxt)
 {
-    char json[CONTROLLER_STATUS_JSON_MAX];
-    controller_status_json(json, sizeof(json));
-    return os_mbuf_append(ctxt->om, json, strlen(json)) == 0
+    conn_slot_t *slot = slot_of(conn);
+    char *json = (slot != NULL) ? slot->snap : s_scratch;
+    size_t len = (slot != NULL) ? slot->snap_len : 0;
+
+    if (ble_status_render_fresh(ctxt->offset, len > 0)) {
+        controller_status_json(json, CONTROLLER_STATUS_JSON_MAX);
+        len = strlen(json);
+        if (slot != NULL) {
+            slot->snap_len = (uint16_t)len;
+        }
+    }
+    return os_mbuf_append(ctxt->om, json, len) == 0
                ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
@@ -196,10 +289,10 @@ static int on_provision_write(struct ble_gatt_access_ctxt *ctxt)
 static int gatt_access(uint16_t conn, uint16_t attr,
                        struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
-    (void)conn; (void)attr; (void)arg;
+    (void)attr; (void)arg;
 
     if (ble_uuid_cmp(ctxt->chr->uuid, &UUID_PAIRING.u) == 0) {
-        return on_pairing_read(ctxt);
+        return on_pairing_read(conn, ctxt);
     }
     if (ble_uuid_cmp(ctxt->chr->uuid, &UUID_PROVISION.u) == 0) {
         return on_provision_write(ctxt);
@@ -208,7 +301,7 @@ static int gatt_access(uint16_t conn, uint16_t attr,
         return on_command_write(ctxt);
     }
     if (ble_uuid_cmp(ctxt->chr->uuid, &UUID_STATUS.u) == 0) {
-        return on_status_read(ctxt);
+        return on_status_read(conn, ctxt);
     }
     return BLE_ATT_ERR_UNLIKELY;
 }
@@ -258,22 +351,64 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
 
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
-        say(event->connect.status == 0 ? "connected" : "connection failed");
         if (event->connect.status == 0) {
-            s_conn = event->connect.conn_handle;
+            slot_take(event->connect.conn_handle);
+            printf("BLE:   connected (%d of %d)\n", connections(), MAX_CONNS);
+            fflush(stdout);
         } else {
-            advertise();
+            say("connection failed");
         }
+        // Advertising stopped when this connection formed. Restart it while a
+        // slot is free, or one stale connection hides the dock from the app.
+        advertise();
         break;
-    case BLE_GAP_EVENT_DISCONNECT:
+    case BLE_GAP_EVENT_DISCONNECT: {
+        conn_slot_t *slot = slot_of(event->disconnect.conn.conn_handle);
+        if (slot != NULL) {
+            slot->in_use = false;
+        }
         say("disconnected");
-        s_conn = BLE_HS_CONN_HANDLE_NONE;
         // The dead-man is not disarmed here on purpose: session/ notices the
         // silence and stops the actuator, exactly as it does for Wi-Fi.
         advertise();                        // always be findable again
         break;
-    case BLE_GAP_EVENT_ENC_CHANGE:
-        say(event->enc_change.status == 0 ? "link encrypted" : "encryption failed");
+    }
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        if (event->subscribe.attr_handle == s_status_handle) {
+            conn_slot_t *slot = slot_of(event->subscribe.conn_handle);
+            if (slot != NULL) {
+                slot->notify = event->subscribe.cur_notify;
+            }
+        }
+        break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        // A phone that forgot the dock pairs again. Drop the old bond and let
+        // it: bonding only buys link encryption -- commands still need the
+        // device key's signature, which only the pairing window hands out.
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+        }
+        say("known phone is pairing again -- old bond replaced");
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+    case BLE_GAP_EVENT_ENC_CHANGE: {
+        // Status and address types say why a bonded phone failed to
+        // re-encrypt: no stored key for it, or an address that did not
+        // resolve to the identity the key is stored under.
+        struct ble_gap_conn_desc d;
+        const int found = ble_gap_conn_find(event->enc_change.conn_handle, &d);
+        printf("BLE:   %s (status %d), peer ota type %d id type %d, bonded %d\n",
+               event->enc_change.status == 0 ? "link encrypted" : "encryption failed",
+               event->enc_change.status,
+               found == 0 ? d.peer_ota_addr.type : -1,
+               found == 0 ? d.peer_id_addr.type : -1,
+               found == 0 ? d.sec_state.bonded : -1);
+        fflush(stdout);
+        break;
+    }
+    case BLE_GAP_EVENT_IDENTITY_RESOLVED:
+        say("peer identity resolved");
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
         advertise();
@@ -286,21 +421,41 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
 
 static void advertise(void)
 {
-    struct ble_hs_adv_fields fields = {0};
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.name = (uint8_t *)s_name;
-    fields.name_len = strlen(s_name);
-    fields.name_is_complete = 1;
-    fields.uuids128 = (ble_uuid128_t *)&UUID_SERVICE;
-    fields.num_uuids128 = 1;
-    fields.uuids128_is_complete = 1;
-    ble_gap_adv_set_fields(&fields);
+    if (ble_gap_adv_active() || connections() >= MAX_CONNS) {
+        return;
+    }
+
+    struct ble_hs_adv_fields adv = {0};
+    adv.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    adv.uuids128 = (ble_uuid128_t *)&UUID_SERVICE;
+    adv.num_uuids128 = 1;
+    adv.uuids128_is_complete = 1;
+
+    struct ble_hs_adv_fields rsp = {0};
+    rsp.name = (uint8_t *)s_name;
+    rsp.name_len = strlen(s_name);
+    rsp.name_is_complete = 1;
 
     struct ble_gap_adv_params params = {
         .conn_mode = BLE_GAP_CONN_MODE_UND,
         .disc_mode = BLE_GAP_DISC_MODE_GEN,
     };
-    ble_gap_adv_start(s_addr_type, NULL, BLE_HS_FOREVER, &params, on_gap_event, NULL);
+
+    const char *step = "advert";
+    int rc = ble_gap_adv_set_fields(&adv);
+    if (rc == 0) {
+        step = "scan response";
+        rc = ble_gap_adv_rsp_set_fields(&rsp);
+    }
+    if (rc == 0) {
+        step = "start";
+        rc = ble_gap_adv_start(s_addr_type, NULL, BLE_HS_FOREVER, &params,
+                               on_gap_event, NULL);
+    }
+    if (rc != 0) {
+        printf("BLE:   advertising failed at %s, rc %d\n", step, rc);
+        fflush(stdout);
+    }
 }
 
 static void on_sync(void)
@@ -314,6 +469,9 @@ static void on_sync(void)
              addr[1], addr[0]);
     ble_svc_gap_device_name_set(s_name);
 
+    int bonds = 0;
+    ble_store_util_count(BLE_STORE_OBJ_TYPE_OUR_SEC, &bonds);
+    printf("BLE:   %d bond(s) loaded\n", bonds);
     printf("BLE:   advertising as \"%s\" -- press P to open pairing\n", s_name);
     fflush(stdout);
     advertise();
@@ -355,6 +513,12 @@ void ble_link_start(void)
     ble_svc_gatt_init();
     ESP_ERROR_CHECK(ble_gatts_count_cfg(GATT_SERVICES));
     ESP_ERROR_CHECK(ble_gatts_add_svcs(GATT_SERVICES));
+
+    // Bonds: NimBLE sets up its own store (ble_store_config_init, called from
+    // its privacy init under CONFIG_BT_NIMBLE_STATIC_TO_DYNAMIC). It keeps
+    // them in RAM unless CONFIG_BT_NIMBLE_NVS_PERSIST is on -- which spec 005
+    // turns on in sdkconfig.defaults, so a phone paired yesterday reconnects
+    // today, after a reboot, without BOOT and without a pairing prompt.
 
     nimble_port_freertos_init(host_task);
 }

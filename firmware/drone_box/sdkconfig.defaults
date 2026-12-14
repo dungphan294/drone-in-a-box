@@ -20,3 +20,7 @@ CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+# Keep bonds across reboots (spec 005): a paired phone reconnects with no
+# BOOT press and no pairing prompt. Bonds give link encryption only; commands
+# still need the device key's signature.
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
