@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #include "driver/gpio.h"
+#include "esp_err.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -56,7 +57,11 @@ void pair_button_start(void)
 
     xTaskCreate(button_task, "pair_btn", 3072, NULL, 5, &s_task);
 
-    ESP_ERROR_CHECK(gpio_install_isr_service(0));
+    // One ISR service per chip; limit_switch may have installed it already.
+    const esp_err_t err = gpio_install_isr_service(0);
+    if (err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(err);
+    }
     ESP_ERROR_CHECK(gpio_isr_handler_add(PAIR_BUTTON_GPIO, on_press, NULL));
 
     printf("Pair:  press BOOT on the board to open a %d s pairing window\n",

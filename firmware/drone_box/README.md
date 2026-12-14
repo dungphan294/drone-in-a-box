@@ -1,7 +1,7 @@
 # drone_box
 
-Bench firmware for a single linear actuator driven through a **ZK-5AD** dual
-H-bridge, plus a four-wire stepper, controlled over the serial console, a web
+Bench firmware for a single linear actuator driven through a **BTS7960**
+(IBT-2) H-bridge, plus a four-wire stepper, controlled over the serial console, a web
 page or BLE. It is the first firmware step towards the dock controller: it
 proves the actuator, the stepper, the driver modules and the ESP32-S3 PWM path
 all work together before any state machine is built on top.
@@ -17,16 +17,20 @@ Target: **ESP32-S3**, **ESP-IDF v6.0.2**.
 
 ## Hardware
 
-### Actuator — ZK-5AD
+### Actuator — BTS7960 (IBT-2)
 
-| ESP32-S3 | ZK-5AD | Notes |
+| ESP32-S3 | BTS7960 | Notes |
 | --- | --- | --- |
-| GPIO5 | D3 | Motor 2 input A — "extend" |
-| GPIO4 | D2 | Motor 2 input B — "retract" |
+| GPIO5 | RPWM | Input A — "extend", roof up |
+| GPIO4 | LPWM | Input B — "retract", roof down |
+| — | R_EN, L_EN | Tied high (enabled) |
+| GPIO1 | R_IS | Current sense, through 680 Ω to GND and 10 kΩ / 1 µF — see [Roof-up from current](#roof-up-from-current) |
 | GND | GND | Must be common, or nothing works |
 
-The ZK-5AD takes its motor supply separately. Its inputs read high at 2.2–6.0 V,
-so 3.3 V logic is in spec. D0/D1 drive motor 1 and are unused here.
+The BTS7960 takes its motor supply separately. With both inputs low it turns
+both low-side switches on, so **stop brakes** rather than coasts. Earlier
+builds used a ZK-5AD on the same two pins (D3/D2); some sections below still
+describe what was found on it.
 
 > **Pin caveat:** GPIO4/5 are `ADC1_CH3`/`ADC1_CH4`. Wi-Fi owns ADC2 on the S3,
 > so ADC1 (GPIO1–10) is the only ADC available once SoftAP is running, and
@@ -63,7 +67,7 @@ Each is wired **C → GND, NC → the GPIO**, with the internal pull-up.
 
 | ESP32-S3 | Switch | Stops |
 | --- | --- | --- |
-| GPIO9 | Retract | The actuator while it retracts (the sketch's "down" end) |
+| GPIO9 | Actuator | The actuator while it is driven on **GPIO4** — `r` and the `B` raw hold (the sketch's `PWM_DOWN`) |
 | GPIO10 | Stepper CCW | The stepper while it turns counter-clockwise (the sketch's "forward") |
 | GPIO11 | Stepper CW | The stepper while it turns clockwise (the sketch's "backward") |
 
@@ -86,7 +90,7 @@ components/board_config/include/board_config.h
 ```
 
 Nothing else holds a value you are meant to change. The component headers keep
-their own names — `WIFI_AP_SSID`, `TRAVEL_MS`, `SPEED_MIN_PCT` — but each is
+their own names — `WIFI_AP_SSID`, `STEPPER_RPM`, `SPEED_MIN_PCT` — but each is
 defined from the `BOARD_*` value in `board_config.h`, so there is exactly one
 place to edit and the components keep documenting their own contracts.
 
@@ -96,8 +100,8 @@ place to edit and the components keep documenting their own contracts.
 | `BOARD_ACTUATOR_PWM_FREQ_HZ`, `BOARD_ACTUATOR_PWM_BITS` | Carrier frequency and duty resolution |
 | `BOARD_STEPPER_IN1`…`IN4` | The four stepper driver inputs |
 | `BOARD_STEPPER_STEPS_PER_REV`, `BOARD_STEPPER_RPM` | Stepper nameplate and run speed; together they set the step interval |
-| `BOARD_LIMIT_RETRACT_PIN`, `BOARD_LIMIT_STEPPER_CCW_PIN`, `..._CW_PIN` | The three limit switches, named for the motion each stops |
-| `BOARD_LIMIT_POLL_MS` | How often they are read; bounds the overshoot past a switch |
+| `BOARD_LIMIT_ACTUATOR_PIN`, `BOARD_LIMIT_STEPPER_CCW_PIN`, `..._CW_PIN` | The three limit switch inputs (GPIO9, 10, 11) |
+| `BOARD_LIMIT_ACTUATOR_GUARDS_PIN` | The actuator output (GPIO4) whose drive runs into the GPIO9 switch; the key it maps to is worked out from the two actuator pins |
 | `BOARD_PAIR_BUTTON_GPIO`, `..._DEBOUNCE_MS` | The BOOT button that gates pairing |
 | `BOARD_WIFI_AP_SSID`, `BOARD_WIFI_AP_PASSWORD` | The dock's own access point |
 | `BOARD_WIFI_AP_CHANNEL`, `BOARD_WIFI_AP_MAX_CONN` | SoftAP radio settings |
@@ -106,9 +110,11 @@ place to edit and the components keep documenting their own contracts.
 | `BOARD_BLE_NAME_PREFIX` | Advertised name stem, e.g. `dock-3f8a` |
 | `BOARD_BLE_PAIRING_WINDOW_S` | How long the pairing window stays open |
 | `BOARD_BLE_UUID_BASE` | The 15 shared bytes of the five service UUIDs |
-| `BOARD_TRAVEL_MS`, `BOARD_LEVELS`, `BOARD_STEP_SPEED_PCT` | Stroke, level count, timed-move speed |
-| `BOARD_HOME_OVERTRAVEL_PCT` | Overtravel into the end stop when homing |
 | `BOARD_SPEED_MIN_PCT` | Stall floor; slower requests clamp up to it |
+| `BOARD_CURRENT_SENSE_PIN`, `..._OHMS`, `BOARD_BTS7960_K_ILIS` | R_IS input (GPIO1), its resistor to GND, and the driver's sense ratio |
+| `BOARD_ROOF_UP_BLANK_MS`, `..._RUN_MA`, `..._STOP_MA`, `..._SETTLE_MS` | Roof-up from current: blanking, "running", "stopped" and how long stopped (**set RUN/STOP from the web reading**) |
+| `BOARD_IS_FAULT_MV` | IS voltage that means a driver fault, not load |
+| `BOARD_ROOF_UP_MS`, `BOARD_ROOF_UP_MARGIN_PCT` | Roof-up stroke time at 100 % (**measure it**; 10 s is a placeholder) and the margin added before the auto-stop |
 | `BOARD_SESSION_TIMEOUT_MS` | Dead-man switch window |
 
 Two rules keep the file usable:
@@ -163,14 +169,10 @@ The default lives in [`sdkconfig.defaults`](sdkconfig.defaults).
 | --- | --- |
 | `e` | Extend — PWM on GPIO5, GPIO4 low |
 | `r` | Retract — PWM on GPIO4, GPIO5 low |
-| `s` | Stop — both pins low (coast), **and the stepper off** |
+| `s` | Stop — both pins low (brakes on the BTS7960), **and the stepper off** |
 | `5`–`9` | Speed 50 %–90 % |
 | `0` | Full speed (100 %) |
 | `1`–`4` | Clamped to 50 % — below that the actuator stalls under load |
-| `h` | Home: drive to the fully **retracted** end, set level 0 |
-| `t` | Top: drive to the fully **extended** end, set level 5 |
-| `+` / `-` | Move one level and stop |
-| `p` | Print the current level |
 | `c` | Stepper on, **clockwise** — turns continuously until stopped |
 | `w` | Stepper on, **counter-clockwise** |
 | `f` | Stepper **off** — stops and releases the coils |
@@ -218,16 +220,16 @@ rather than trusting a client to:
 
 | State | Then | Result |
 | --- | --- | --- |
-| Stepper running | `e`, `r`, `h`, `t`, `+`, `-`, `A`, `B` | `Stepper is running -- press f to stop it first` |
+| Stepper running | `e`, `r`, `A`, `B` | `Stepper is running -- press f to stop it first` |
 | Actuator energised | `c`, `w` | `Actuator is energised (e, A=256 B=129) -- press s first` |
 | Either | `s` | Stops **both** |
-| Either | `f`, `p`, `d`, speed keys | Allowed — none of them energises anything |
+| Either | `f`, `d`, speed keys | Allowed — none of them energises anything |
 
 Three decisions worth keeping:
 
 **It refuses rather than taking over.** A command that stopped the other motor
-to get its turn would mean one mistyped key could halt a lift mid-travel, and
-dead reckoning would be lost with it. The operator is told what is in the way
+to get its turn would mean one mistyped key could halt a lift mid-travel. The
+operator is told what is in the way
 and stops it deliberately.
 
 **`s` is never blocked, and it stops everything.** An operator reaching for
@@ -255,39 +257,113 @@ stops both. `/api/scan` likewise refuses while *either* motor runs.
 
 ## Limit switches
 
-A pressed switch stops the motion it guards, and only that motion. Backing off
-is always allowed — it is how the switch gets released.
+The switches behave as in
+[`../LimitSwitchMotor/LimitSwitchMotor.ino`](../LimitSwitchMotor/LimitSwitchMotor.ino),
+the sketch tested on the dock, with one addition: **once a switch has stopped a
+motion, that motion stays blocked until the motor has moved the other way.**
+The requirements are in
+[`specs/002-limit-switch-parity`](../../specs/002-limit-switch-parity/spec.md).
 
-| Switch | Stops | A start toward it says |
-| --- | --- | --- |
-| Retract | `r`, `h`, `-`, `B` (anything that retracts) | `Blocked: retract limit switch is pressed -- extend (e) to move off it` |
-| Stepper CCW | `w` | `Blocked: stepper-ccw limit switch is pressed -- turn the other way to move off it` |
-| Stepper CW | `c` | `Blocked: stepper-cw limit switch is pressed -- turn the other way to move off it` |
+| Switch | Stops and blocks | Released by | A blocked start says |
+| --- | --- | --- | --- |
+| GPIO9 actuator | `r`, `B` — the drive on GPIO4 | `e` or `A` | `Blocked: actuator limit reached -- extend (e) to move off it` |
+| GPIO10 stepper CCW | `w` | `c` | `Blocked: stepper-ccw limit reached -- turn the other way to move off it` |
+| GPIO11 stepper CW | `c` | `w` | `Blocked: stepper-cw limit reached -- turn the other way to move off it` |
 
-Two layers, both in `controller`:
+**There is no position control.** `e` and `r` run until you press `s` or a
+switch stops them; `h`, `t`, `+`, `-` and `p` are gone. The GPIO5 end of the
+actuator has no GPIO switch, as in the sketch: the actuator's own built-in end
+switch ends that travel. See [Roof-up auto-stop](#roof-up-auto-stop) for how the
+stepper is freed there.
 
-**Refuse the start.** `refused_by_limit()` sits next to the interlock at the top
-of `controller_handle()`, so serial, HTTP and BLE are all covered. The motor
-never moves at all, rather than moving for one poll and being stopped.
+Three layers, all in `controller`, so serial, web and BLE are covered alike:
 
-**Stop the run.** `limit_switch` polls the pins every `BOARD_LIMIT_POLL_MS` from
-an `esp_timer` and calls `on_limit()` on *every* poll in which a switch reads
-pressed. It is level-triggered, so a motor that gets started against a pressed
-switch anyway is stopped on the next poll. The callback takes the controller's
-lock, so a limit stop cannot interleave with a command arriving on another task.
+**Stop the run** — the sketch's `attachInterrupt(..., RISING)` and the check in
+`loop()`. Each switch has a rising-edge interrupt; the ISR only sets a bit for
+the limit task, as the sketch's ISR only sets a flag. The task takes the
+controller's lock and stops the motor if the guarded motion is under way. A
+press of any length is caught, and nothing polls.
 
-This replaces the sketch's GPIO interrupts. Stopping a motor takes a mutex,
-writes LEDC and prints, none of which belongs in an ISR, and an edge interrupt
-cannot see a switch that was already pressed when the motor started.
+**Refuse the start while pressed** — the sketch's `digitalRead(...) == HIGH`
+check in `actuatorDown()`, `stepperForward()` and `stepperBackward()`.
 
-**It re-establishes the level.** The retract switch *is* the retracted end of
-travel. If a move to that end (`h`) is in flight when it trips, the level
-settles at 0 — a real datum, not a dead-reckoned one. Any other move cut
-short by it leaves the level unknown.
+**Keep refusing after the switch releases** — the addition. A mechanism that
+eases back a hair off its switch would otherwise let the same key drive it
+further into the end stop. The block survives any number of retries from any
+client and lifts only when the motor actually starts the other way. A reboot
+clears it; a switch still pressed at boot is then refused by its level.
 
-The state is in the status JSON as `limitRetract`, `limitCcw` and `limitCw`; the
-web page does not show it yet. Only the retract end has a switch on the actuator:
-extending has none, so it still relies on `t` overtravel and the stall floor.
+**Bound to the pin, not the key.** The sketch stops `PWM_DOWN`, GPIO4.
+`BOARD_LIMIT_ACTUATOR_GUARDS_PIN` says the same here, and the firmware works
+out from `BOARD_ACTUATOR_PIN_A`/`_B` which keys that is. Swap the two actuator
+pins and the guard follows the pin; a guard pin on neither does not compile.
+
+The rule itself — which command is which motion, what blocks it, what releases
+it — is in the hardware-free `command` component under host test (U20–U26).
+The status JSON carries `limitActuator`/`limitCcw`/`limitCw` (pressed now) and
+`blockedActuator`/`blockedCcw`/`blockedCw` (stopped by its switch, not yet
+released); the web page shows both in its **Limits** row.
+
+## Roof-up auto-stop
+
+The roof-up end (`e`, GPIO5) has no switch the ESP32 can read: the actuator's
+built-in switch cuts the motor, but the firmware would keep driving GPIO5 and
+the interlock would keep refusing the stepper until someone pressed STOP. So
+the firmware stops that drive by itself after a full stroke's time:
+
+    BOARD_ROOF_UP_MS × 100 / speed % × (100 + BOARD_ROOF_UP_MARGIN_PCT) / 100
+
+12 s at 100 %, 24 s at 50 % with the shipped values. Then it prints
+`Up: auto-stop after N ms -- roof assumed up, actuator stopped`, and `c`/`w`
+start without STOP. The web Direction row counts down (`extending · auto-stop in 7 s`).
+
+- Every `e`, raw `A` or speed key while going up restarts the timer at full
+  length; `s`, `r`, raw `B` and the dead-man cancel it.
+- Nothing is latched: `e` again just drives up for another full time, and the
+  built-in switch holds it at the top.
+- **It is a timer, not a sensor.** If the roof is slower than the time plus
+  margin, the drive stops short and the stepper is allowed. **Measure
+  `BOARD_ROOF_UP_MS`**: time the roof from fully down to fully up at 100 %,
+  put the figure in `board_config.h`, rebuild, then check at 50 % (R03).
+
+With current sensing working (next section) the roof normally stops on current
+first, and this timer is only the fallback. The design and options are in
+[`specs/003-roof-up-end-signal`](../../specs/003-roof-up-end-signal/spec.md).
+
+## Roof-up from current
+
+The BTS7960's **R_IS** pin reports the current of the roof-up drive (RPWM).
+When the actuator's built-in switch opens at the top, that current collapses
+while the firmware is still driving. So, while the roof goes up:
+
+1. The first `BOARD_ROOF_UP_BLANK_MS` after a start or speed change are ignored.
+2. Running current (≥ `RUN_MA`) must have been seen — a loose R_IS wire reads 0
+   and must never look like "roof up".
+3. Current then below `STOP_MA` for `SETTLE_MS` → `Limit: roof up (current dropped) -- actuator stopped`.
+   The stepper is free at once, and `e` is blocked
+   (`Blocked: roof-up reached -- retract (r) to move off it`) until `r` has run.
+4. An IS reading at `BOARD_IS_FAULT_MV` or above is the driver's own fault
+   signal → `Driver fault (IS high) -- actuator stopped`.
+
+The timer in [Roof-up auto-stop](#roof-up-auto-stop) stays as the fallback.
+
+```
+ R_IS ──┬── 680 Ω ── GND          V = I_motor / 8500 × 680  →  80 mV per amp
+        └── 10 kΩ ──┬── GPIO1     RC averages the 20 kHz PWM; 10 kΩ limits pin current
+                    1 µF
+                    GND           L_IS is not connected
+```
+
+ADC continuous mode (DMA) samples at 2 kHz; the frame interrupt wakes a task
+every 32 ms, so nothing polls. The web Status table shows **Current** as
+`mA (IS mV)` all the time. **`RUN_MA` (600) and `STOP_MA` (250) are
+placeholders:** watch the Current row while the roof goes up and once it is at
+the top, then set them between those two readings. If the reading is about
+half what you expect, the IBT-2 may already have a resistor on R_IS — measure
+R_IS → GND unpowered and fix `BOARD_CURRENT_SENSE_OHMS`.
+
+The rule is host tested (U29–U34); the design is in
+[`specs/004-roof-up-current-sense`](../../specs/004-roof-up-current-sense/spec.md).
 
 ## Web UI
 
@@ -523,8 +599,7 @@ components/
   command/               byte -> command, duty and clamp arithmetic
   actuator/              the two PWM pins, LEDC, decay modes
   stepper_motor/         the four stepper GPIOs, stepped by timer
-  limit_switch/          three NC limit switch inputs, polled by timer
-  positioner/            dead-reckoned levels, non-blocking timed moves
+  limit_switch/          three NC limit switch inputs, rising-edge interrupts
   controller/            the one command path every client shares
   auth/                  request signing, canonical forms, replay window
   secrets/               device key, replay high-water mark, Wi-Fi creds in NVS
@@ -547,7 +622,7 @@ use the IP address"* instead of answering to `dock.local`.
 The split is along one line: **`command/` and `auth/` touch no hardware and
 include no ESP-IDF headers.** They are plain C and compile with a bare `gcc`,
 so everything that can be got wrong by reasoning — the duty full-scale
-correction, the stall-floor clamp, level bounds, the parse table, the canonical
+correction, the stall-floor clamp, the limit-switch latch, the parse table, the canonical
 forms, the replay window — is unit tested on a host with no board attached. See
 [Unit tests (host)](#unit-tests-host). Everything that needs a chip lives in
 the other components.
@@ -563,12 +638,11 @@ property that makes them testable.
 | Component | Public API | Depends on |
 | --- | --- | --- |
 | `board_config` | `BOARD_*` constants only; no code, no link dependency | nothing |
-| `command` | `command_parse()`, `command_energises_actuator/stepper()`, `speed_clamp()`, `speed_is_clamped()`, `speed_to_duty()`, `level_step_valid()`, `command_url_decode()` | `board_config` |
+| `command` | `command_parse()`, `command_energises_actuator/stepper()`, `speed_clamp()`, `speed_is_clamped()`, `speed_to_duty()`, `command_motion()`, `limit_allows()` and the latch, `command_url_decode()` | `board_config` |
 | `actuator` | `actuator_init/set/hold_raw/set_slow_decay/slow_decay/is_driving`, duty, frequency and pin-name getters | `command`, `board_config`, LEDC, GPIO |
 | `stepper_motor` | `stepper_motor_init/start/stop/running/dir/dir_name/steps` | `board_config`, GPIO, `esp_timer` |
-| `limit_switch` | `limit_switch_init/pressed/name` | `board_config`, GPIO, `esp_timer` |
-| `positioner` | `positioner_init/complete/go_end/step/cancel/limit_reached/level/moving` | `actuator`, `board_config`, `esp_timer` |
-| `controller` | `controller_init/handle/status_json/emergency_stop/reveal_key` | `command`, `actuator`, `stepper_motor`, `limit_switch`, `positioner`, `secrets` |
+| `limit_switch` | `limit_switch_init/pressed/name` | `board_config`, GPIO |
+| `controller` | `controller_init/handle/status_json/emergency_stop/reveal_key` | `command`, `actuator`, `stepper_motor`, `limit_switch`, `secrets` |
 | `auth` | `auth_init()`, `auth_canonical()`, `auth_canonical_blob()`, `auth_verify()`, `auth_verify_blob()`, `auth_nonce_acceptable()`, `auth_equal_ct()` | nothing |
 | `secrets` | `secrets_init/device_key/key_is_new/rotate_key`, nonce high-water, Wi-Fi get/set/clear, pairing window, `secrets_hmac_sha256()` | `auth`, `board_config`, NVS, mbedTLS |
 | `session` | `session_init()`, `session_touch()`, `session_any_live()` | `controller`, `actuator`, `stepper_motor`, `board_config`, `esp_timer` |
@@ -606,10 +680,9 @@ mbedTLS itself. That indirection is what keeps it host-testable.
 ring buffer and wakes the task; between commands the CPU is free and the idle
 task runs.
 
-Timed level moves use an `esp_timer` one-shot rather than sleeping: `start_move()`
-arms it and returns immediately, and `move_done()` stops the actuator from the timer
-task when the step is due. So the console stays responsive mid-move, and there is
-no `vTaskDelay()` and no busy-wait anywhere in the program.
+The limit switches wake a task from a GPIO interrupt instead of being polled,
+so the console stays responsive while a motor runs and there is no
+`vTaskDelay()` and no busy-wait anywhere in the program.
 
 The stepper is the same trick with a periodic timer. Arduino's `Stepper::step()`
 busy-waits through `delayMicroseconds()` for the whole move, which would freeze
@@ -639,7 +712,7 @@ equivalent under load.
 
 | | Off-phase | Pins (extend @ duty `d`) | Behaviour |
 | --- | --- | --- | --- |
-| **Fast decay** | both inputs low → coast | `A = d`, `B = 0` | Torque collapses below full speed; through a gearbox the actuator does not move at all |
+| **Fast decay** | both inputs low (ZK-5AD: coast; BTS7960: low-side brake) | `A = d`, `B = 0` | Torque collapses below full speed; through a gearbox the actuator does not move at all |
 | **Slow decay** (default) | both inputs high → brake | `A = 256`, `B = 256 - d` | Current keeps circulating, low-speed torque holds up, speed tracks duty |
 
 The original Arduino sketch used fast decay. It appeared to work only because
@@ -648,15 +721,15 @@ high, the other low. The first time a speed key was pressed, the actuator
 stopped responding — which is how this was found.
 
 Press `d` to toggle and compare on the bench. Stop (`s`) always drives both
-inputs low, i.e. coast, in either mode.
+inputs low in either mode — on the BTS7960 that brakes.
 
 ### Query values arrive encoded
 
 `httpd_query_key_value()` returns the value **still percent-encoded**. `?c=%2B`
 yields the three characters `%2B`, not `+`. Every command byte that is an
-unreserved URL character survives untouched, which is why `e`, `r`, `s`, `h`,
-`t` and the digits all worked while **Step +** silently did nothing: the handler
-was passing `'%'` to the parser, which correctly ignored it.
+unreserved URL character survives untouched, which is why `e`, `r`, `s` and the
+digits all worked while the old **Step +** button silently did nothing: the
+handler was passing `'%'` to the parser, which correctly ignored it.
 
 `command_url_decode()` lives in the `command` component rather than the web
 handler, because it is pure string logic and belongs where it can be unit
@@ -692,45 +765,6 @@ actuator-off-at-boot. Different: the blocking interrupt-driven read instead of
 `Serial.available()` polling, the explicit full-scale correction that Arduino
 applies silently, and the duty readback added to each echo.
 
-## Levels and travel calibration
-
-The stroke is split into **5 steps**. `+` and `-` move exactly one step and
-stop; `h` and `t` drive to the end stops and establish the datum.
-
-There is **no position feedback** on this rig, so position is dead-reckoned
-from actuator run time. That holds only if every timed move runs at the same
-speed — `STEP_SPEED_PCT`, 100 % — and starts from a known datum. Any manual
-jog (`e`, `r`, `s`, `A`, `B`) therefore marks the level **unknown** until you
-home again.
-
-Timed moves are non-blocking: an `esp_timer` one-shot stops the actuator when
-the step is due, so the console stays responsive and there is still no `delay()`
-anywhere in the program.
-
-### You must calibrate `TRAVEL_MS`
-
-In `components/board_config/include/board_config.h`:
-
-```c
-#define BOARD_TRAVEL_MS         10000
-```
-
-The default is a **placeholder**. Measure it:
-
-1. Press `h` and wait for `Level: 0/5`.
-2. Press `t` and time with a stopwatch until the actuator reaches the stop.
-3. Put that figure in `BOARD_TRAVEL_MS`, rebuild, reflash.
-
-`STEP_MS` is `TRAVEL_MS / LEVELS` and `HOME_MS` is
-`TRAVEL_MS × BOARD_HOME_OVERTRAVEL_PCT / 100` — both derived in
-`positioner.h`, so they cannot drift out of step with the stroke. The shipped
-130 % is deliberate overtravel, so homing always reaches the end stop
-regardless of starting position.
-
-> Homing drives the actuator into its internal limit switch and holds there for
-> the remaining overtravel. That is a stall. It is brief and at the end stop it
-> is how homing works, but do not extend `HOME_MS` beyond what you need.
-
 ## Unit tests (host)
 
 The `command` component is hardware-free, so it is tested on the development
@@ -754,9 +788,9 @@ the CMake file fails with a clear message if it is not.
 | ID | Test | Asserts |
 | --- | --- | --- |
 | U01 | `test_parse_directions` | `e`/`r`/`s` map to `CMD_DIRECTION` with the right value |
-| U02 | `test_parse_levels_and_modes` | `h`,`t`,`+`,`-`,`p`,`d`,`A`,`B`,`c`,`w`,`f` map correctly |
+| U02 | `test_parse_modes` | `d`,`A`,`B`,`c`,`w`,`f` map correctly |
 | U03 | `test_parse_digits` | Digits map to percent; `0` is **100 %**, not 0 % |
-| U04 | `test_parse_ignores_noise` | CR, LF, space, `z`, `E`, `o`, `n`, `m`, `0x00`, `0xFF` are ignored — case matters |
+| U04 | `test_parse_ignores_noise` | CR, LF, space, `z`, `E`, `o`, `n`, `m`, `0x00`, `0xFF` and the removed `h`,`t`,`+`,`-`,`p` are ignored — case matters |
 | U05 | `test_speed_clamp_raises_weak_speeds` | 10 %, 30 %, 0 %, −5 % all come out at the floor |
 | U06 | `test_speed_clamp_passes_usable_speeds` | 50/70/100 pass through; 150 caps to 100 |
 | U07 | `test_speed_is_clamped_reports_accurately` | Boundary at exactly 50 % |
@@ -764,13 +798,26 @@ the CMake file fails with a clear message if it is not.
 | U09 | `test_duty_matches_arduino_map` | 50/60/70/80/90 % → 127/153/178/204/229 |
 | U10 | `test_duty_applies_the_clamp` | A weak speed yields the floor's duty, not a stalling one |
 | U11 | `test_duty_never_exceeds_full_scale` | Sweeps −20…150 %: never above 256, never a silent 0 |
-| U12 | `test_level_steps_inside_range` | Steps within 0…5 are allowed |
-| U13 | `test_level_steps_refuse_past_the_ends` | Steps past either end are refused |
-| U14 | `test_decode_plus_reaches_the_parser` | **`%2B` decodes to `+` and parses as a step** — the Step + regression |
+| U14 | `test_decode_plus_reaches_the_parser` | **`%2B` decodes to `+`** — the old Step + regression |
 | U15 | `test_decode_handles_ordinary_values` | Unreserved chars pass through; `%41%42`, lowercase hex |
 | U16 | `test_decode_is_robust_to_junk` | `+`→space, truncated `%`, `%A`, `%ZZ`, short-buffer overrun, zero-length buffer |
-| U17 | `test_actuator_commands_are_recognised` | `e`,`r`,`h`,`t`,`+`,`-`,`A`,`B` all count as energising the actuator |
-| U18 | `test_stop_and_queries_are_never_blocked` | **`s` does not energise** — so the interlock can never block STOP; nor do `p`, `d`, speed keys or noise |
+| U17 | `test_actuator_commands_are_recognised` | `e`,`r`,`A`,`B` all count as energising the actuator |
+| U18 | `test_stop_and_queries_are_never_blocked` | **`s` does not energise** — so the interlock can never block STOP; nor do `d`, speed keys or noise |
+| U20 | `test_motion_per_command` | `e`/`A` are input A, `r`/`B` input B, `c` CW, `w` CCW; `s`, `f`, speed and `d` are no motion |
+| U21 | `test_motion_from_duties` | The driven input is the one with the larger duty, in both decay modes and a raw hold |
+| U22 | `test_guard_follows_the_pin` | The guard pin picks input A or B by pin; a pin on neither, or both inputs on one pin, gives none |
+| U23 | `test_board_switch_guards_the_gpio4_drive` | **With this board's pins GPIO9 guards `r` and `B`, never `e` or `A`**; switches are GPIO9/10/11 as in the sketch |
+| U24 | `test_pressed_switch_blocks_only_its_motion` | A pressed switch blocks its motion; stop is never blocked |
+| U25 | `test_trip_stays_blocked_after_the_switch_releases` | **After a trip the motion stays blocked with the switch released, over 50 retries**, and is not released by the same direction, the other motor or stop |
+| U26 | `test_moving_the_other_way_releases_the_trip` | Moving the other way releases only that switch's block; a pressed switch still blocks |
+| U27 | `test_roof_up_timeout_scales_with_speed` | 12 s at 100 %, 24 s at 50 %, floor applied below 50 %, never shorter than the stroke, no overflow |
+| U28 | `test_roof_up_timer_is_on_the_unswitched_end` | **The timer is on `e`/`A`, the end opposite the GPIO9 guard, never `r`/`B`** |
+| U29 | `test_is_voltage_to_motor_current` | 80 mV across 680 Ω is 1 A; no divide by zero or overflow |
+| U30 | `test_current_drop_after_running_is_roof_up` | Running, then low for the settle time → roof up; one frame short → not yet |
+| U31 | `test_no_running_current_never_claims_roof_up` | **A dead R_IS wire (0 mA throughout) never reads as roof up** |
+| U32 | `test_blanking_ignores_low_start` | Low current inside the blanking time does not count |
+| U33 | `test_short_dip_or_mid_current_is_not_roof_up` | A dip shorter than the settle time, or current between the thresholds, is not roof up |
+| U34 | `test_fault_level_is_a_fault_at_any_time` | IS at the fault level is a fault, even during blanking |
 | U19 | `test_the_two_sides_never_overlap` | `c` and `w` are the stepper's energising commands, `f` is not, and over all 256 bytes no command is on both sides |
 
 ### `auth` suite — request authorisation (spec FR1, FR2)
@@ -806,30 +853,28 @@ fail is decoration.
 `'s'`, i.e. letting the interlock block STOP, makes it fail with
 `energises_actuator('s') is not false`. Verified by doing exactly that.
 
+**U25 has teeth** — making `limit_allows()` ignore the latch, i.e. the old
+blocked-only-while-pressed rule, makes it fail.
+
 **U14 is honest about its limits.** It proves the decoder works; it cannot prove
 the HTTP handler *calls* it, because that needs a chip. W11 covers that half.
-Two tests, one bug, because the bug lived in the seam between them.
 
 The remaining components need a chip, so they are covered by the bench tests
-below rather than unit tests. Splitting them further — a mockable
-`IActuatorDriver` behind `positioner` — is the natural next step if you want
-level logic under test too.
+below rather than unit tests.
 
 ## Test cases
 
 Bench tests, run on hardware over the serial console; the host unit tests above
 cover the arithmetic. `[A=.. B=..]` is the duty readback in
-the echo line. Reset the board before each group. Calibrate `TRAVEL_MS` before
-running the level tests, or the timings will not match.
+the echo line. Reset the board before each group.
 
 ### Boot and console
 
 | ID | Purpose | Input | Expected output | Expected behaviour |
 | --- | --- | --- | --- | --- |
-| T01 | Boot banner | reset with monitor open | `Ready:`, `Diag:`, `Decay:`, `Level:`, `Step:` lines | — |
+| T01 | Boot banner | reset with monitor open | `Ready:`, `Diag:`, `Decay:`, `Limit:`, `Step:` lines | — |
 | T02 | PWM frequency and transport | reset | `PWM: 20000 Hz on UART0` (or `USB-Serial-JTAG`) | — |
 | T03 | Motors off at boot | reset | — | Actuator does not move; stepper coils released |
-| T04 | Level unknown at boot | reset, `p` | `Level: unknown (press h to home)` | — |
 | T05 | Invalid char ignored | `z` | No output | No state change |
 | T06 | Line endings ignored | send with CRLF | One echo line only | No spurious commands |
 | T07 | Console survives reconnect | close/reopen monitor, `s` | Echo appears | Commands still accepted |
@@ -840,7 +885,7 @@ running the level tests, or the timings will not match.
 | --- | --- | --- | --- | --- |
 | T08 | Extend, full speed | `0` `e` | `Direction: e, speed: 100%  [A=256 B=0]` | Extends |
 | T09 | Retract, full speed | `r` | `Direction: r, speed: 100%  [A=0 B=256]` | Retracts |
-| T10 | Stop coasts | `s` | `Direction: s, speed: 100%  [A=0 B=0]` | Stops, both inputs low |
+| T10 | Stop | `s` | `Direction: s, speed: 100%  [A=0 B=0]` | Stops, both inputs low |
 | T11 | Full scale is 256 | `0` `e` | `A=256`, **not** `A=255` | Regression test for the full-scale gotcha |
 | T12 | Extend at 50 % | `5` `e` | `Direction: e, speed: 50%  [A=256 B=129]` | Extends, visibly slower |
 | T13 | Retract at 50 % | `5` `r` | `Direction: r, speed: 50%  [A=129 B=256]` | Retracts, visibly slower |
@@ -852,33 +897,56 @@ running the level tests, or the timings will not match.
 
 | ID | Purpose | Input | Expected output | Expected behaviour |
 | --- | --- | --- | --- | --- |
-| T17 | Decay toggle | `d` | `Decay: fast (coast off-phase)` | Mode switches, re-applied immediately |
+| T17 | Decay toggle | `d` | `Decay: fast (inputs low off-phase)` | Mode switches, re-applied immediately |
 | T18 | Fast decay stalls at low speed | `d` `5` `e` | `[A=127 B=0]` | Actuator stalls — documents why slow decay is the default |
 | T19 | Both modes agree at 100 % | `0` `e`, then `d` `e` | `[A=256 B=0]` both times | Identical behaviour |
 
-### End stops (maximum and minimum)
+### Limit switches
+
+Press the switch by hand, or jumper the GPIO to 3.3 V, to simulate it. Pressed
+reads high; an unplugged NC wire reads the same.
 
 | ID | Purpose | Input | Expected output | Expected behaviour |
 | --- | --- | --- | --- | --- |
-| T20 | Home to minimum | `h` | `Homing to retracted end (...)` then `Level: 0/5` | Reaches the retracted stop and stops |
-| T21 | Drive to maximum | `t` | `Homing to extended end (...)` then `Level: 5/5` | Reaches the extended stop and stops |
-| T22 | Cannot step past maximum | at level 5, `+` | `Already at extended end (level 5/5)` | No movement |
-| T23 | Cannot step past minimum | at level 0, `-` | `Already at retracted end (level 0/5)` | No movement |
-| T24 | Stroke time matches `TRAVEL_MS` | `h`, then time `t` | — | Stopwatch within ~10 % of `TRAVEL_MS`; recalibrate if not |
-| T25 | Homing is idempotent | `h` twice | `Level: 0/5` both times | Second run just holds at the stop |
+| L01 | Actuator stops at its switch | `r`, then press GPIO9 | `Limit: actuator switch pressed -- actuator stopped` | Stops at once; `[A=0 B=0]` |
+| L02 | **Insisting is refused** | after L01, release GPIO9, `r` ×5, web **Retract**, `B` | `Blocked: actuator limit reached -- extend (e) to move off it` every time | Never moves further |
+| L03 | The way off is open | after L02, `e` | `Direction: e, ...` | Moves away from the switch |
+| L04 | Released after moving off | after L03, `s`, `r` | `Direction: r, ...` | Retracts again, until GPIO9 stops it |
+| L05 | Pressed blocks without a trip | idle, hold GPIO9, `r` | `Blocked: actuator limit reached ...` | No movement; `e` allowed |
+| L06 | Short tap is caught | `r`, tap GPIO9 briefly | `Limit: actuator switch pressed ...` | Stops — the edge interrupt latches it |
+| L07 | Stepper CCW stops and stays blocked | `w`, press GPIO10, release, `w` | `Limit: stepper-ccw ...`, then `Blocked: stepper-ccw limit reached ...` | Coils released; no further CCW |
+| L08 | Stepper CW stops and stays blocked | `c`, press GPIO11, release, `c` | `Limit: stepper-cw ...`, then `Blocked: stepper-cw ...` | Coils released; no further CW |
+| L09 | Stepper backs off | after L07, `c` | `Stepper: on clockwise ...` | Turns away; `w` then allowed again |
+| L10 | Reversal into a pressed switch is refused | hold GPIO10, `c`, then `w` | `Blocked: stepper-ccw limit reached ...` | Keeps turning clockwise |
+| L11 | Broken wire fails safe | unplug GPIO9 switch, `r` | `Blocked: actuator limit reached ...` | NC reads as pressed |
+| L12 | **Stepper starts after the switch stop** | after L01, `c` | `Stepper: on clockwise ...` | No `press s first`: the switch stopped the drive |
+| L13 | GPIO5 end has no switch | `e` to the end, `c` before the auto-stop | `Actuator is energised ... -- press s first` | Built-in switch ends travel; see R01 for the auto-stop |
+| L14 | Web shows it | after L01, look at **Limits** | `up clear · actuator blocked · ccw clear · cw clear` | Matches the console |
+| L15 | Direction mapping | `w`, press GPIO10 | Stepper stops | If GPIO11 stops it instead, swap the two stepper switch pins in `board_config.h` |
 
-### Levels
+### Roof-up auto-stop
 
 | ID | Purpose | Input | Expected output | Expected behaviour |
 | --- | --- | --- | --- | --- |
-| T26 | Step up one level | `h` then `+` | `Level 0 -> 1 (...)` then `Level: 1/5` | Moves one step, **stops by itself** |
-| T27 | Walk the whole range | `h` then `+` ×5 | Levels 1,2,3,4,5 in turn | Five roughly equal steps, ends at the extended stop |
-| T28 | Step down | at level 5, `-` ×5 | Levels 4,3,2,1,0 | Returns to the retracted end |
-| T29 | Step without homing | reset, `+` | `Level unknown -- press h or t first` | No movement |
-| T30 | Manual jog invalidates position | `h`, `+`, `e`, `s`, `p` | `Level: unknown` | Dead reckoning correctly discarded |
-| T31 | Console stays live during a move | during `+`, press `p` | `Level: moving...` immediately | Actuator still running — proves non-blocking |
-| T34 | Arrival is announced | `h` | `Level: 0/5` when the move ends | Printed by the completion callback, not polled |
-| T35 | Stepping mid-move is refused | during `+`, press `+` | `Move in progress -- wait for it, or press s to abort` | Second move not started; dead reckoning stays sound |
+| R01 | **Stepper freed at the top** (timer) | unplug R_IS so only the timer acts, `0` `e`, wait 12 s, then `c` | `Up: auto-stop after 12000 ms -- roof assumed up, actuator stopped`, then `Stepper: on clockwise ...` | No STOP needed |
+| R02 | Stop cancels it | `e`, then `s` within 12 s, wait | No `Up:` line | — |
+| R03 | **Time is long enough** | from fully down, `5` `e` | `Up:` after 24000 ms | Roof is fully up **before** the message; raise `BOARD_ROOF_UP_MS` if not |
+| R04 | Speed change restarts it | `0` `e`, after 5 s press `9` | `Up:` ~13.3 s after the `9` | Never sooner than a full time |
+| R05 | Web countdown | `e` from the page | Direction shows `auto-stop in N s` counting down | Clears at the stop |
+| R06 | Dead-man cancels it | `e` from the page, close the tab | `STOP: web client stopped responding`, no `Up:` later | — |
+
+### Roof-up from current
+
+| ID | Purpose | Input | Expected output | Expected behaviour |
+| --- | --- | --- | --- | --- |
+| C01 | Idle reading | reset, open the page | Current near 0 mA | Note the IS offset in mV; `STOP_MA` must sit above it |
+| C02 | **Running current** | `0` `e`, watch Current | Steady reading while moving | Note it; `RUN_MA` must sit below it |
+| C03 | **Roof up by current** | from fully down, `0` `e` | `Limit: roof up (current dropped) -- actuator stopped` | Well before the timer's `Up:` line; `c` then starts without STOP |
+| C04 | Up is blocked after | after C03, `e` ×3 and web Extend | `Blocked: roof-up reached -- retract (r) to move off it` | No movement; `r` releases it |
+| C05 | Slow speed | from fully down, `5` `e` | Same as C03 | Running current still above `RUN_MA` |
+| C06 | No false stop | `e`, load or hold the roof mid-travel | No `roof up` line | Current rises, never falls below `STOP_MA` |
+| C07 | **Loose sense wire** | unplug R_IS, `e` to the top | No `roof up` line; the timer's `Up:` line stops it | Fallback works |
+| C08 | Pin voltage | meter on GPIO1 during C02 and at stall | Always < 3.3 V | — |
 
 ### Stepper and the interlock
 
@@ -893,15 +961,15 @@ running the level tests, or the timings will not match.
 | S07 | Step count does not unwind on reversal | `c`, note N, `w`, note N again | N keeps rising | Count is "how long turning", not a position |
 | S08 | Stepper off releases the coils | `c` then `f` | `Stepper: off (coils released)` | Stops; no holding torque, no warm driver |
 | S09 | `f` when already off | `f` | `Stepper: off` | No change |
-| S10 | Direction is remembered | `w` `f` then `p`-poll the web status | `stepperDir` stays `ccw` while off | Next start without a direction key would use it |
-| S11 | Console stays live while turning | `c`, then `p` | `Level: …` immediately | Stepper still turning — proves non-blocking |
+| S10 | Direction is remembered | `w` `f` then poll the web status | `stepperDir` stays `ccw` while off | Next start without a direction key would use it |
+| S11 | Console stays live while turning | `c`, then `d` | `Decay: …` immediately | Stepper still turning — proves non-blocking |
 | S12 | **Actuator refused while stepping** | `c`, then `e` | `Stepper is running -- press f to stop it first` | Actuator does not move; stepper keeps turning |
-| S13 | Every actuator key refused | `c`, then `r`,`h`,`t`,`+`,`-`,`A`,`B` | Same refusal each time | `[A=0 B=0]` throughout |
+| S13 | Every actuator key refused | `c`, then `e`,`r`,`A`,`B` | Same refusal each time | `[A=0 B=0]` throughout |
 | S14 | **Stepper refused while driving** | `e`, then `c` — and again with `w` | `Actuator is energised (e, A=…) -- press s first` | Neither direction starts |
 | S15 | Raw hold counts as energised | `s` `A`, then `c` | `Actuator is energised (s, A=256 B=0) …` | The `actuator_is_driving()` case, not `direction != 's'` |
 | S16 | **STOP stops both** | `c`, then `s` | `Stepper off. Direction: s … [A=0 B=0]` | Both motors stop |
 | S17 | Stop is never blocked | `c`, then `s` | Accepted, not refused | The interlock must never gate STOP |
-| S18 | Queries pass the gate | `c`, then `p`, `d`, `5` | Normal replies | None of them energises anything |
+| S18 | Queries pass the gate | `c`, then `d`, `5` | Normal replies | None of them energises anything |
 | S19 | Handover works | `c` `f` `e` `s` `w` | Each accepted in turn | Alternating control, no reset needed |
 | S20 | Restart resets the step count | `c` `f` `c` `c` | Second `c c` reports a small N | Count is per run, reset by a start from idle, not by a reversal |
 | S21 | A revolution is 200 steps | `c`, mark the shaft, watch N | One turn per 200 steps | Confirms `BOARD_STEPPER_STEPS_PER_REV` against your motor |
@@ -915,12 +983,11 @@ running the level tests, or the timings will not match.
 | W03 | Status poll | watch the page idle | Values refresh ~2.5×/s | No page reload, button state preserved |
 | W04 | Command from web | tap **Extend** | Actuator extends | Serial log shows `web: e -> ...` |
 | W05 | Both clients agree | tap **Extend**, then press `s` on serial | Page shows stopped within 400 ms | One state, two views |
-| W06 | Levels from web | tap **Home**, then **Step +** | Level display tracks | Same dead reckoning as serial |
 | W07 | **Heartbeat stop** | tap **Extend**, then close the browser tab | Actuator stops within ~1.5 s | Serial prints `STOP: web client stopped responding` |
 | W08 | Heartbeat ignores serial-only | never open the page, drive with `e` | Actuator keeps running | Watchdog stays disarmed |
 | W09 | Out of range | tap **Extend**, walk the phone out of range | Actuator stops | Same path as W07 |
 | W10 | Bad request | `curl -X POST "http://192.168.4.1/api/cmd"` | HTTP 400 | No state change |
-| W11 | **Encoded command** | tap **Step +** | Level advances | `?c=%2B` must decode; see U14 |
+| W11 | **Encoded command** | signed request with `c=%2B` | `web: ignored byte 0x2b` | Decoded to `+` before parsing (U14); `+` is no longer a command |
 | W12 | Unknown command logged | authorised request with `c=z` | `web: ignored byte 0x7a` in serial | No state change |
 | W13 | **Unsigned request refused** | `curl -X POST "http://192.168.4.1/api/cmd?c=e"` | HTTP 401, `AUTH: refused /api/cmd -- missing X-Dock-Nonce` | Actuator does not move |
 | W14 | Bad signature refused | valid nonce, wrong signature | 401, `-- bad signature` | No movement |
@@ -994,8 +1061,7 @@ running the level tests, or the timings will not match.
 | P09 | Wi-Fi setup from the page | enter SSID + password, **Join network** | `WiFi: provisioned "…" from the web UI` | Station joins; AP stays up |
 | P10 | Credentials not logged | watch the console during P09 | SSID shown, password never | Password stays out of scrollback |
 | P11 | Signed page requests | tap any control after pairing | Command executes | Page is a real authorised client |
-| T32 | New command cancels a move | during `+`, press `s` | `Direction: s ... [A=0 B=0]` | Stops at once, level unknown |
-| T33 | Step size is `TRAVEL_MS / 5` | measure one `+` | — | Within ~10 % of `STEP_MS` |
+| T32 | Stop mid-run | during `e`, press `s` | `Direction: s ... [A=0 B=0]` | Stops at once |
 
 ### Duty mapping reference
 
@@ -1017,13 +1083,13 @@ Integer truncation is intentional — it matches Arduino's `map()`.
 This is bench firmware, not the dock controller. It deliberately does **not**
 have:
 
-- **Position feedback.** Levels are dead-reckoned from time. Any slip, load
-  change or supply sag makes the reported level a lie, and nothing detects it.
-  The real controller wants a potentiometer or encoder on ADC1.
-- **Limit-switch inputs.** Nothing tells the firmware an end stop was reached;
-  homing just drives for longer than the stroke and relies on the actuator's
-  internal switches. Repeated stalls at full duty are a plausible way to damage
-  a half-bridge.
+- **Position control or feedback.** The actuator only extends, retracts and
+  stops; the switches are the only thing that knows an end was reached. The
+  real controller wants a potentiometer or encoder on ADC1.
+- **A limit switch at every end.** The actuator's GPIO5 (`e`) end has none, as
+  in the sketch: an unattended `e` runs until `s`, the dead-man, or the
+  actuator's own built-in switch, and a stall at full duty there is a plausible
+  way to damage a half-bridge.
 - **Stall or current detection.** No feedback of any kind.
 - **A state machine.** Commands act immediately and there is no notion of a
   safe position. The one interlock that exists — actuator *or* stepper, never
@@ -1036,11 +1102,9 @@ have:
 - **Stepper ramping.** Start, stop and reversal are all abrupt. At 200 RPM with
   a light load that is fine; under load, or faster, a reversal can slip steps
   and nothing notices. A real axis wants acceleration ramps and feedback.
-- **Unit tests beyond `command` and `auth`.** `actuator` and `positioner` talk
-  to hardware
-  directly, so the level arithmetic and timed-move sequencing are only covered
-  by bench tests. Putting a mockable driver interface behind `positioner` would
-  bring them under host test too.
+- **Unit tests beyond `command` and `auth`.** `actuator`, `stepper_motor` and
+  `limit_switch` talk to hardware directly, so they are only covered by bench
+  tests. The limit-switch *rule* is in `command` and is host tested.
 - **Calibrated speed.** Duty is not linear in rod speed. The 50 % clamp is a
   measured-by-hand floor, not a characterised one.
 

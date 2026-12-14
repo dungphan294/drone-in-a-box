@@ -1,7 +1,12 @@
-// Dock lift firmware: one linear actuator on ZK-5AD channel B (motor 2) plus a
+// Dock lift firmware: one linear actuator on a BTS7960 (IBT-2) driver plus a
 // four-wire stepper, ESP32-S3. Pins and tunables are in board_config.h.
-// Wiring: GPIO5 -> D3 (extend), GPIO4 -> D2 (retract), GPIO15-18 -> stepper IN1-IN4, grounds common.
-// Limit switches (NC, C -> GND): GPIO9 retract, GPIO10 stepper CCW, GPIO11 stepper CW.
+// Wiring: GPIO5 -> RPWM (extend), GPIO4 -> LPWM (retract), R_IS -> GPIO1 (current), GPIO15-18 -> stepper IN1-IN4, grounds common.
+// Limit switches (NC, C -> GND), as LimitSwitchMotor.ino: GPIO9 stops the actuator
+// drive on GPIO4 (r), GPIO10 stepper CCW (w), GPIO11 stepper CW (c). A stopped
+// direction stays refused until the motor has moved the other way.
+// The roof-up end (e) has no GPIO switch: the drive stops itself after
+// BOARD_ROOF_UP_MS (scaled by speed, plus a margin) so the stepper is freed --
+// unless current sensing on R_IS sees the built-in switch open first (spec 004).
 //
 // One mechanism, one supply, so one motor at a time: the firmware refuses the
 // second while the first is energised. See `controller` and the README.
@@ -12,8 +17,6 @@
 //
 //   e = extend, r = retract, s = stop (both motors)
 //   5..9 = speed 50%..90%, 0 = full speed (100%); 1..4 clamp to 50%
-//   h = home retracted (level 0), t = top extended (level 5)
-//   +/- = move one level and stop, p = show level
 //   c = stepper clockwise, w = stepper counter-clockwise, f = stepper off
 //   d = toggle slow/fast decay, A/B = hold one pin high (diagnostic)
 //
@@ -23,8 +26,7 @@
 //                No ESP-IDF headers: unit tested on the host.
 //   actuator/    the two PWM pins, LEDC, decay modes.
 //   stepper_motor/ the four stepper GPIOs, stepped by timer, never blocking.
-//   limit_switch/ three NC limit switch inputs, polled by timer.
-//   positioner/  dead-reckoned levels, non-blocking timed moves.
+//   limit_switch/ three NC limit switch inputs, rising-edge interrupts.
 //   controller/  the single command path both clients share.
 //   auth/        request signing and replay window. No ESP-IDF headers.
 //   secrets/     device key, replay high-water mark, Wi-Fi credentials in NVS.
@@ -35,8 +37,8 @@
 //   pair_button/ BOOT button: the physical gate on handing out the key.
 //   webserver/   signed REST endpoints and the diagnostic page.
 //
-// See README.md. BOARD_TRAVEL_MS in board_config.h must be measured on your
-// actuator before the level commands mean anything.
+// See README.md. There is no position control: e and r run until s or a limit
+// switch stops them.
 
 #include <stdio.h>
 
@@ -46,7 +48,6 @@
 #include "ble_link.h"
 #include "command.h"
 #include "controller.h"
-#include "positioner.h"
 #include "actuator.h"
 #include "pair_button.h"
 #include "secrets.h"
@@ -93,8 +94,14 @@ static void banner(void)
     printf("Diag:  A = hold GPIO%d high (no PWM), B = hold GPIO%d high\n",
            BOARD_ACTUATOR_PIN_A, BOARD_ACTUATOR_PIN_B);
     printf("Decay: slow (brake off-phase). Press d to toggle fast/slow.\n");
-    printf("Level: h = home retracted, t = top extended, +/- = one step, p = show\n");
-    printf("       %d steps of %d ms over a %d ms stroke\n", LEVELS, STEP_MS, TRAVEL_MS);
+    printf("Limit: GPIO%d stops the actuator on GPIO%d; GPIO%d stops w, GPIO%d stops c\n",
+           BOARD_LIMIT_ACTUATOR_PIN, BOARD_LIMIT_ACTUATOR_GUARDS_PIN,
+           BOARD_LIMIT_STEPPER_CCW_PIN, BOARD_LIMIT_STEPPER_CW_PIN);
+    printf("       a stopped direction stays blocked until the motor moves the other way\n");
+    printf("Up:    e stops when R_IS (GPIO%d) drops below %d mA for %d ms,\n",
+           BOARD_CURRENT_SENSE_PIN, BOARD_ROOF_UP_STOP_MA, BOARD_ROOF_UP_SETTLE_MS);
+    printf("       or after %d ms at 100%% (+%d%%) as a fallback\n",
+           BOARD_ROOF_UP_MS, BOARD_ROOF_UP_MARGIN_PCT);
     printf("Step:  c = clockwise, w = counter-clockwise, f = off"
            " -- %d steps/rev at %d rpm\n", STEPPER_STEPS_PER_REV, STEPPER_RPM);
     printf("       pressing the other direction reverses it where it stands, no ramp\n");

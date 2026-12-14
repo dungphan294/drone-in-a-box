@@ -8,8 +8,8 @@
 
 // Pin numbers and the carrier come from board_config.h; the LEDC enum choices
 // below stay here, because board_config.h must not include ESP-IDF headers.
-#define ACTUATOR_PIN_A         ((gpio_num_t)BOARD_ACTUATOR_PIN_A)   // to D3
-#define ACTUATOR_PIN_B         ((gpio_num_t)BOARD_ACTUATOR_PIN_B)   // to D2
+#define ACTUATOR_PIN_A         ((gpio_num_t)BOARD_ACTUATOR_PIN_A)   // to RPWM
+#define ACTUATOR_PIN_B         ((gpio_num_t)BOARD_ACTUATOR_PIN_B)   // to LPWM
 
 #define PWM_FREQ_HZ   BOARD_ACTUATOR_PWM_FREQ_HZ
 #define PWM_MODE      LEDC_LOW_SPEED_MODE   // the S3 has low-speed channels only
@@ -63,9 +63,9 @@ static void bind_pin(gpio_num_t pin, ledc_channel_t channel)
 // Two ways to PWM an H-bridge, and they are not equivalent under load.
 //
 // Fast decay: drive one input with PWM, hold the other low. The off-phase
-// leaves both inputs low, the bridge goes high-impedance and the motor coasts.
-// Through a gearbox the torque collapses and anything below full speed does
-// not move at all.
+// leaves both inputs low. On the ZK-5AD this was written for, that coasts and
+// the torque collapsed below full speed; on the BTS7960 both-low turns both low
+// sides on, so the off-phase brakes through the low sides instead.
 //
 // Slow decay: hold the direction input at full scale and PWM the *other* input
 // inverted. The off-phase puts both inputs high, shorting the motor terminals
@@ -77,7 +77,7 @@ static void apply(void)
     const uint32_t d = speed_to_duty(s_speed_pct);
 
     if (s_direction == 's') {
-        write_channel(CH_A, 0);             // both low: coast
+        write_channel(CH_A, 0);             // both low: BTS7960 brakes (both low sides on)
         write_channel(CH_B, 0);
     } else if (s_slow_decay) {
         const uint32_t off = DUTY_FULL_SCALE - d;

@@ -5,8 +5,6 @@ command_t command_parse(uint8_t c)
     switch (c) {
     case 'e': case 'r': case 's':
         return (command_t){ CMD_DIRECTION, (int)c };
-    case 'h': case 't':
-        return (command_t){ CMD_LEVEL_END, (int)c };
     case 'A': case 'B':
         return (command_t){ CMD_RAW_HOLD, (int)c };
     case 'c': case 'w': case 'f':
@@ -19,12 +17,6 @@ command_t command_parse(uint8_t c)
         // is the one worth designing out. 'c' and 'w' are three keys apart and
         // read the way CW/CCW does.
         return (command_t){ CMD_STEPPER, (int)c };
-    case '+':
-        return (command_t){ CMD_LEVEL_STEP, +1 };
-    case '-':
-        return (command_t){ CMD_LEVEL_STEP, -1 };
-    case 'p':
-        return (command_t){ CMD_LEVEL_SHOW, 0 };
     case 'd':
         return (command_t){ CMD_DECAY_TOGGLE, 0 };
     case 'K':
@@ -51,8 +43,6 @@ bool command_energises_actuator(command_t cmd)
     switch (cmd.kind) {
     case CMD_DIRECTION:
         return cmd.value != 's';            // stopping is always allowed
-    case CMD_LEVEL_END:
-    case CMD_LEVEL_STEP:
     case CMD_RAW_HOLD:                      // holds one input at full scale
         return true;
     default:
@@ -67,6 +57,131 @@ bool command_energises_stepper(command_t cmd)
 {
     // Either direction energises it; 'f' is the only CMD_STEPPER that does not.
     return cmd.kind == CMD_STEPPER && (cmd.value == 'c' || cmd.value == 'w');
+}
+
+motion_t command_motion(command_t cmd)
+{
+    switch (cmd.kind) {
+    case CMD_DIRECTION:
+        return cmd.value == 'e' ? MOTION_ACTUATOR_A
+             : cmd.value == 'r' ? MOTION_ACTUATOR_B
+             : MOTION_NONE;                 // 's' drives nothing
+    case CMD_RAW_HOLD:
+        return cmd.value == 'A' ? MOTION_ACTUATOR_A : MOTION_ACTUATOR_B;
+    case CMD_STEPPER:
+        return cmd.value == 'c' ? MOTION_STEPPER_CW
+             : cmd.value == 'w' ? MOTION_STEPPER_CCW
+             : MOTION_NONE;                 // 'f' drives nothing
+    default:
+        return MOTION_NONE;
+    }
+}
+
+motion_t motion_opposite(motion_t m)
+{
+    switch (m) {
+    case MOTION_ACTUATOR_A:  return MOTION_ACTUATOR_B;
+    case MOTION_ACTUATOR_B:  return MOTION_ACTUATOR_A;
+    case MOTION_STEPPER_CW:  return MOTION_STEPPER_CCW;
+    case MOTION_STEPPER_CCW: return MOTION_STEPPER_CW;
+    default:                 return MOTION_NONE;
+    }
+}
+
+motion_t actuator_motion_from_duties(uint32_t duty_a, uint32_t duty_b)
+{
+    if (duty_a > duty_b) return MOTION_ACTUATOR_A;
+    if (duty_b > duty_a) return MOTION_ACTUATOR_B;
+    return MOTION_NONE;
+}
+
+motion_t limit_guarded_actuator_motion(int guard_pin, int pin_a, int pin_b)
+{
+    if (pin_a == pin_b)     return MOTION_NONE;     // nonsense wiring: refuse to choose
+    if (guard_pin == pin_a) return MOTION_ACTUATOR_A;
+    if (guard_pin == pin_b) return MOTION_ACTUATOR_B;
+    return MOTION_NONE;
+}
+
+static bool motion_valid(motion_t m)
+{
+    return m > MOTION_NONE && m < MOTION_COUNT;
+}
+
+void limit_latch_trip(limit_latch_t *latch, motion_t m)
+{
+    if (motion_valid(m)) {
+        latch->tripped |= (uint8_t)(1u << m);
+    }
+}
+
+void limit_latch_started(limit_latch_t *latch, motion_t m)
+{
+    const motion_t other = motion_opposite(m);
+    if (motion_valid(other)) {
+        latch->tripped &= (uint8_t)~(1u << other);
+    }
+}
+
+bool limit_latch_is_tripped(const limit_latch_t *latch, motion_t m)
+{
+    return motion_valid(m) && (latch->tripped & (1u << m)) != 0;
+}
+
+bool limit_allows(const limit_latch_t *latch, motion_t m, bool guard_pressed)
+{
+    if (!motion_valid(m)) {
+        return true;                        // stop, speed, queries: never blocked
+    }
+    return !guard_pressed && !limit_latch_is_tripped(latch, m);
+}
+
+uint32_t roof_up_timeout_ms(uint32_t full_ms, int speed_pct, int margin_pct)
+{
+    const uint64_t at_speed = (uint64_t)full_ms * 100u / (uint64_t)speed_clamp(speed_pct);
+    const uint64_t ms = at_speed * (uint64_t)(100 + (margin_pct > 0 ? margin_pct : 0)) / 100u;
+    return ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+}
+
+uint32_t is_mv_to_motor_ma(uint32_t mv, uint32_t ohms, uint32_t k_ilis)
+{
+    if (ohms == 0) {
+        return 0;
+    }
+    const uint64_t ma = (uint64_t)mv * k_ilis / ohms;
+    return ma > UINT32_MAX ? UINT32_MAX : (uint32_t)ma;
+}
+
+void roof_up_detector_reset(roof_up_detector_t *d)
+{
+    d->driving_ms   = 0;
+    d->low_ms       = 0;
+    d->seen_running = false;
+}
+
+roof_up_event_t roof_up_detector_feed(roof_up_detector_t *d, uint32_t dt_ms,
+                                      uint32_t motor_ma, uint32_t is_mv,
+                                      const roof_up_params_t *p)
+{
+    if (is_mv >= p->fault_mv) {
+        return ROOF_UP_FAULT;               // at any time, blanking or not
+    }
+    d->driving_ms += dt_ms;
+    if (motor_ma >= p->run_ma) {
+        d->seen_running = true;             // real current proves the wire, even in blanking
+        d->low_ms = 0;
+        return ROOF_UP_NONE;
+    }
+    if (d->driving_ms < p->blank_ms) {
+        d->low_ms = 0;                      // nothing low counts yet
+        return ROOF_UP_NONE;
+    }
+    if (motor_ma < p->stop_ma && d->seen_running) {
+        d->low_ms += dt_ms;
+        return d->low_ms >= p->settle_ms ? ROOF_UP_REACHED : ROOF_UP_NONE;
+    }
+    d->low_ms = 0;                          // between the thresholds, or never ran
+    return ROOF_UP_NONE;
 }
 
 int speed_clamp(int pct)
@@ -122,10 +237,4 @@ size_t command_url_decode(const char *in, char *out, size_t out_len)
 
     out[w] = '\0';
     return w;
-}
-
-bool level_step_valid(int level, int step, int levels)
-{
-    const int next = level + step;
-    return next >= 0 && next <= levels;
 }

@@ -17,12 +17,14 @@
 
 // Buffer every caller of controller_status_json() must provide.
 //
-// The JSON carries two CONTROLLER_REPLY_MAX strings (levelText and event) on
-// top of about 270 bytes of keys and numbers, so a buffer sized by eye goes
+// The JSON carries one CONTROLLER_REPLY_MAX string (event) on top of about
+// 420 bytes of keys and numbers, so a buffer sized by eye goes
 // from "comfortable" to "silently truncated" the moment a field is added --
 // and a truncated body fails JSON.parse() in the browser, which reads as the
 // dock having gone away. One constant, derived, so adding a field is safe.
-#define CONTROLLER_STATUS_JSON_MAX  (320 + 2 * CONTROLLER_REPLY_MAX)
+// Keep the worst case under 512 bytes too: that is BLE's attribute limit, and
+// the status characteristic carries the same JSON (417 bytes at spec 004).
+#define CONTROLLER_STATUS_JSON_MAX  (448 + CONTROLLER_REPLY_MAX)
 
 void controller_init(void);
 
@@ -34,7 +36,7 @@ bool controller_handle(uint8_t c, char *reply, size_t reply_len);
 // Current state as JSON, for the web UI's status poll.
 void controller_status_json(char *out, size_t out_len);
 
-// Stop both motors now and invalidate dead reckoning. Used by the web client's
+// Stop both motors now. Used by the web client's
 // heartbeat watchdog when a browser stops polling mid-move.
 void controller_emergency_stop(const char *why);
 

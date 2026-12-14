@@ -1,4 +1,4 @@
-// The ZK-5AD / actuator driver layer: owns the two PWM pins and nothing else.
+// The BTS7960 / actuator driver layer: owns the two PWM pins and nothing else.
 #pragma once
 
 #include <stdbool.h>
@@ -6,7 +6,8 @@
 
 void actuator_init(void);
 
-// direction: 'e' extend, 'r' retract, 's' stop (coast). speed_pct is clamped
+// direction: 'e' extend, 'r' retract, 's' stop (both inputs low: on a BTS7960
+// that turns both low sides on, which brakes). speed_pct is clamped
 // to the stall floor by the command layer's speed_clamp().
 void actuator_set(char direction, int speed_pct);
 
@@ -16,7 +17,7 @@ void actuator_set(char direction, int speed_pct);
 // pin, wire or driver-module fault in one keypress.
 void actuator_hold_raw(char which);
 
-// Slow decay brakes during the off-phase; fast decay coasts. See README.
+// Slow decay: off-phase both inputs high. Fast decay: off-phase both low. See README.
 void actuator_set_slow_decay(bool slow);
 bool actuator_slow_decay(void);
 

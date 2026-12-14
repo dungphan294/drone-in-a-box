@@ -3,7 +3,8 @@
 // This component contains NO hardware access and NO ESP-IDF headers on
 // purpose: it is plain C17 and can be compiled and unit tested on a host with
 // nothing but a C compiler. Everything that can be got wrong by reasoning --
-// the duty full-scale correction, the stall-floor clamp, level bounds -- lives
+// the duty full-scale correction, the stall-floor clamp, the limit-switch
+// latch -- lives
 // here rather than in the driver layer.
 #pragma once
 
@@ -31,9 +32,6 @@ typedef enum {
     CMD_IGNORE,         // unrecognised byte, CR, LF
     CMD_DIRECTION,      // value: 'e', 'r' or 's'
     CMD_SPEED,          // value: requested percent, before clamping
-    CMD_LEVEL_STEP,     // value: +1 or -1
-    CMD_LEVEL_END,      // value: 'h' (retracted) or 't' (extended)
-    CMD_LEVEL_SHOW,
     CMD_DECAY_TOGGLE,
     CMD_RAW_HOLD,       // value: 'A' or 'B'
     CMD_STEPPER,        // value: 'c' on clockwise, 'w' on counter-clockwise, 'f' off
@@ -59,11 +57,117 @@ command_t command_parse(uint8_t c);
 // hardware one -- so it lives here, under host test, and `controller` enforces
 // it in a single place using these two.
 //
-// "Energise" is the test, not "is about the motor": stop ('s') and the level
-// query ('p') are about the actuator and neither one drives it, so neither is
-// blocked by a running stepper.
+// "Energise" is the test, not "is about the motor": stop ('s') and the speed
+// keys are about the actuator and neither one drives it, so neither is blocked
+// by a running stepper.
 bool command_energises_actuator(command_t cmd);
 bool command_energises_stepper(command_t cmd);
+
+// ---------------------------------------------------------------------------
+// Limit switches: what a switch blocks, and for how long (spec 002)
+// ---------------------------------------------------------------------------
+//
+// The rule, from LimitSwitchMotor.ino plus one addition:
+//   * a switch stops the one motion that runs into it, never the other way;
+//   * a start of that motion is refused while the switch reads pressed;
+//   * and -- the addition -- once a switch has stopped a motion, that motion
+//     stays refused even after the switch releases, from every client and
+//     however often it is asked, until the motor has started the other way.
+//     Without it, a mechanism that rolls back a hair off the switch could be
+//     driven further into the end stop by pressing the same key again.
+//
+// Hardware-free on purpose, so the rule is under host test.
+
+// The four motions a limit switch can guard.
+typedef enum {
+    MOTION_NONE = -1,
+    MOTION_ACTUATOR_A,      // actuator driven on input A: 'e', raw 'A'
+    MOTION_ACTUATOR_B,      // actuator driven on input B: 'r', raw 'B'
+    MOTION_STEPPER_CW,      // 'c'
+    MOTION_STEPPER_CCW,     // 'w'
+    MOTION_COUNT,
+} motion_t;
+
+// The motion a command would start. MOTION_NONE for stop, speed, 'f' and
+// everything else that cannot drive a motor into a switch.
+motion_t command_motion(command_t cmd);
+
+// The other way on the same motor. MOTION_NONE in, MOTION_NONE out.
+motion_t motion_opposite(motion_t m);
+
+// The actuator motion under way, judged from the two duties: the driven input
+// always carries the larger duty, in both decay modes and in a raw hold, while
+// a raw hold leaves the direction reading 's'. MOTION_NONE when equal.
+motion_t actuator_motion_from_duties(uint32_t duty_a, uint32_t duty_b);
+
+// Which actuator motion runs into a switch, given the actuator output pin the
+// switch guards. The sketch binds its switch to a pin (PWM_DOWN, GPIO4), not
+// to a key, so this does too: swap the two actuator pins and the guard moves
+// with the pin. MOTION_NONE when the guard pin is neither input -- a wiring
+// mistake the firmware refuses to build with.
+motion_t limit_guarded_actuator_motion(int guard_pin, int pin_a, int pin_b);
+
+// One bit per motion: set when a switch stopped it.
+typedef struct {
+    uint8_t tripped;
+} limit_latch_t;
+
+// A switch has just stopped motion `m`: block it until the motor goes the other way.
+void limit_latch_trip(limit_latch_t *latch, motion_t m);
+
+// Motion `m` has started: the opposite motion is moving off its switch, so
+// that switch's block is lifted. Starting `m` itself never lifts `m`'s block.
+void limit_latch_started(limit_latch_t *latch, motion_t m);
+
+bool limit_latch_is_tripped(const limit_latch_t *latch, motion_t m);
+
+// The one question every start asks: may motion `m` begin? Not while the
+// switch guarding it reads pressed, and not after that switch has stopped it.
+// `guard_pressed` is false for a motion no switch guards.
+bool limit_allows(const limit_latch_t *latch, motion_t m, bool guard_pressed);
+
+// How long the roof-up drive may run before the firmware stops it (spec 003):
+// full_ms is the stroke time at 100 %, the speed goes through speed_clamp(),
+// and margin_pct is added on top. 64-bit inside, so it cannot overflow.
+uint32_t roof_up_timeout_ms(uint32_t full_ms, int speed_pct, int margin_pct);
+
+// ---------------------------------------------------------------------------
+// Roof-up from current (spec 004)
+// ---------------------------------------------------------------------------
+
+// BTS7960 IS voltage across `ohms` to the motor current it reports, in mA:
+// I_motor = (mv / ohms) * k_ilis. 64-bit inside. 0 if ohms is 0.
+uint32_t is_mv_to_motor_ma(uint32_t mv, uint32_t ohms, uint32_t k_ilis);
+
+typedef struct {
+    uint32_t blank_ms;      // ignore this long after a start or speed change
+    uint32_t run_ma;        // at or above: the motor is really running
+    uint32_t stop_ma;       // below: the motor has stopped
+    uint32_t settle_ms;     // stopped for this long = the roof is up
+    uint32_t fault_mv;      // IS at or above: driver fault
+} roof_up_params_t;
+
+typedef struct {
+    uint32_t driving_ms;    // since the last reset
+    uint32_t low_ms;        // continuous time below stop_ma
+    bool     seen_running;  // run_ma has been seen since the last reset
+} roof_up_detector_t;
+
+typedef enum {
+    ROOF_UP_NONE,
+    ROOF_UP_REACHED,        // the built-in switch has cut the motor
+    ROOF_UP_FAULT,          // the BTS7960 is signalling a fault
+} roof_up_event_t;
+
+// Start of a roof-up drive, or a speed change: blanking starts again.
+void roof_up_detector_reset(roof_up_detector_t *d);
+
+// One reading, `dt_ms` after the previous one, while the roof-up drive is on.
+// "Reached" needs running current first, so a loose IS wire (reads 0) never
+// claims the roof is up -- the spec-003 timer covers that case.
+roof_up_event_t roof_up_detector_feed(roof_up_detector_t *d, uint32_t dt_ms,
+                                      uint32_t motor_ma, uint32_t is_mv,
+                                      const roof_up_params_t *p);
 
 // Raise a speed below the stall floor up to it. Returns the usable percent.
 int speed_clamp(int pct);
@@ -73,9 +177,6 @@ bool speed_is_clamped(int pct);
 
 // Speed percent to LEDC duty, including the full-scale correction above.
 uint32_t speed_to_duty(int pct);
-
-// Would level + step stay within 0..levels?
-bool level_step_valid(int level, int step, int levels);
 
 // Percent-decode a query-string value in place of copying it out raw.
 //
