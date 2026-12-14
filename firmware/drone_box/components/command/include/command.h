@@ -212,3 +212,11 @@ ble_pair_read_t ble_pairing_read(uint16_t offset, bool window_open, bool conn_go
 // connection). False: serve this connection's snapshot, so every packet of
 // one long read comes from the same moment.
 bool ble_status_render_fresh(uint16_t offset, bool have_snapshot);
+
+// A phone the dock holds a bond for asks to pair again. On a link already
+// encrypted with that bond it has not lost its keys: iOS does this when a
+// write is refused with ATT "insufficient authentication", which every nonce
+// probe causes. Replacing the bond then -- and failing the new pairing --
+// left the dock with no bond while the phone kept one. Only an unencrypted
+// link means the phone forgot the dock.
+bool ble_repeat_pairing_replaces_bond(bool link_encrypted);

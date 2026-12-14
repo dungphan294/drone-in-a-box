@@ -504,7 +504,11 @@ dock can pair again: the old bond is replaced. It has one custom GATT service:
 ### Signed BLE writes
 
 Writes are framed **`nonce (8 bytes, little-endian) ‖ signature (32) ‖ payload`**,
-signed exactly like an HTTP request but over the raw payload bytes.
+signed exactly like an HTTP request but over the raw payload bytes. A write that fails
+the signature or the nonce window is refused with ATT **`0x80`**, an
+application error. It used to be `0x05` "insufficient authentication", which
+iOS answers by starting a pairing: on every refusal, so after every dock reboot
+(spec 005, G9). The console line gives the nonce, the mark and which check failed.
 
 **Link encryption is not enough on its own.** The dock pairs "just works", so
 any device in range can bond and obtain an encrypted link — `WRITE_ENC` means
@@ -830,6 +834,7 @@ the CMake file fails with a clear message if it is not.
 | U34 | `test_fault_level_is_a_fault_at_any_time` | IS at the fault level is a fault, even during blanking |
 | U35 | `test_pairing_key_read_survives_a_read_blob` | **The key's Read Blob at MTU 23 is served to the connection that opened the read**, and to nobody else |
 | U36 | `test_status_long_read_serves_one_snapshot` | A status read renders at offset 0; its blobs serve that snapshot. `0x00` (the heartbeat) is ignored |
+| U37 | `test_repeat_pairing_keeps_a_bond_in_use` | **A repeat pairing on an encrypted link keeps the bond**; only an unencrypted one replaces it |
 | U19 | `test_the_two_sides_never_overlap` | `c` and `w` are the stepper's energising commands, `f` is not, and over all 256 bytes no command is on both sides |
 
 ### `auth` suite — request authorisation (spec FR1, FR2)
@@ -1052,7 +1057,7 @@ reads high; an unplugged NC wire reads the same.
 | B11 | Pairing cannot be opened remotely | authorised `P` over HTTP | `pairing is opened from the serial console only` | Window stays shut |
 | B12 | BLE and Wi-Fi coexist | provision over BLE while an app polls over Wi-Fi | Both work | One 2.4 GHz radio shared |
 | B13 | Signed command over BLE | `dock_cli.py blesign cmd e`, write the hex to `…5e04` | `BLE: e -> Direction: e…` | Actuator extends |
-| B14 | **Bonded but unsigned is refused** | write a raw `e` byte to `…5e04` | `refused /ble/cmd -- bad signature` | Proves encryption alone is not authorisation |
+| B14 | **Bonded but unsigned is refused** | write a raw `e` byte to `…5e04` | `refused /ble/cmd -- bad signature`, ATT error `0x80` | Proves encryption alone is not authorisation |
 | B15 | BLE replay refused | write the same signed frame twice | Second refused | Shared nonce window with HTTP |
 | B16 | Status notifies on command | subscribe to `…5e05`, send B13 | Notification with fresh JSON | No polling needed |
 | B17 | **Dead-man covers BLE** | signed extend, then disconnect | Stops ~1.5 s later | `session/` is transport-agnostic |
@@ -1060,6 +1065,8 @@ reads high; an unplugged NC wire reads the same.
 | B20 | **Forgotten phone pairs again** | forget the dock on the phone, `P`, pair again | `known phone is pairing again -- old bond replaced` | No erase needed |
 | B21 | Key read at MTU 23 | `P`, read the key before any MTU exchange | All 32 bytes | The Read Blob is served to the same connection |
 | B22 | Second connection | connect one central, scan with another | Dock still listed; `connected (2 of 2)` | Advertising restarts after a connect |
+| B24 | **Refused write keeps the bond** | reboot the dock, reconnect the app (its first write is refused), reboot again, reconnect | `bond kept`, then `1 bond(s) loaded`, no pop-up | iOS re-pairs on ATT 0x05; the dock ignores that on an encrypted link (spec 005 G8) |
+| B25 | **Dock reboot with the app open** | app Live over BLE, reboot the dock | One `refused … nonce outside the window`, no `asked to pair again`, the app back to Live | Refusals are ATT 0x80, not 0x05 (spec 005 FR-8) |
 | B23 | Quiet heartbeat | the app connected, idle | No `ignored byte 0x00` lines | Dead-man still petted (B17 still passes) |
 | B18 | Control with Wi-Fi off | forget network, power the AP down in menuconfig or move out of range | BLE control still works | Phase 4 goal |
 

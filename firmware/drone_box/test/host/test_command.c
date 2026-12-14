@@ -471,6 +471,15 @@ static void test_status_long_read_serves_one_snapshot(void)
     TEST_ASSERT_EQUAL_INT(CMD_IGNORE, command_parse(0x00).kind);
 }
 
+// U37 (spec 005, G8): a refused write makes iOS ask to pair again on a link
+// already encrypted with its bond. Keep the bond; replace it only when the
+// phone comes back unencrypted, having forgotten the dock.
+static void test_repeat_pairing_keeps_a_bond_in_use(void)
+{
+    TEST_ASSERT_FALSE(ble_repeat_pairing_replaces_bond(true));
+    TEST_ASSERT_TRUE(ble_repeat_pairing_replaces_bond(false));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -515,6 +524,7 @@ int main(void)
     RUN_TEST(test_fault_level_is_a_fault_at_any_time);
     RUN_TEST(test_pairing_key_read_survives_a_read_blob);
     RUN_TEST(test_status_long_read_serves_one_snapshot);
+    RUN_TEST(test_repeat_pairing_keeps_a_bond_in_use);
 
     return UNITY_END();
 }

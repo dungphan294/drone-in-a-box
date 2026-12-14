@@ -42,6 +42,15 @@ static const ble_uuid128_t UUID_STATUS    = UUID128(0x05);
 // device key through the pairing window can produce the signature.
 #define BLE_WRITE_HEADER  (8 + AUTH_SIG_LEN)
 
+// What a refused signature or nonce answers (spec 005, FR-8). Not 0x05
+// "insufficient authentication": iOS takes that as a link-security problem and
+// starts a pairing on every refusal, which stalled the app after each dock
+// reboot. An application error (0x80-0x9F) means only what the app says it
+// means. The app accepts this code, and 0x05 from older firmware.
+#define BLE_REFUSED_SIGNED_WRITE  0x80
+_Static_assert(BLE_REFUSED_SIGNED_WRITE >= 0x80 && BLE_REFUSED_SIGNED_WRITE <= 0x9F,
+               "a refused write must be an ATT application error, not a security code");
+
 // The advert and its scan response are 31 bytes each (spec 005, FR-1). All
 // three fields in one packet came to 32, so NimBLE refused them and the dock
 // advertised with no name and no service: a scan filtered by service, as the
@@ -113,6 +122,13 @@ static void say(const char *what)
 
 static void advertise(void);
 
+static int bonds_stored(void)
+{
+    int n = 0;
+    ble_store_util_count(BLE_STORE_OBJ_TYPE_OUR_SEC, &n);
+    return n;
+}
+
 // The pairing window lives in `secrets` now: both BLE and the web UI hand the
 // key over, so neither transport can own it.
 void ble_link_open_pairing(uint32_t seconds) { secrets_open_pairing(seconds); }
@@ -170,9 +186,15 @@ static int unwrap_signed(struct ble_gatt_access_ctxt *ctxt, const char *path,
     if (!auth_verify_blob(secrets_device_key(), "BLE", path,
                           *payload, *payload_len, nonce, sig,
                           secrets_nonce_high_water())) {
-        printf("BLE:   refused %s -- bad signature or replayed nonce\n", path);
+        // Nonce and mark are public (/api/nonce serves the mark): printing
+        // them says whether a refusal was the nonce window or the signature.
+        const uint64_t mark = secrets_nonce_high_water();
+        printf("BLE:   refused %s -- %s (nonce %llu, mark %llu)\n", path,
+               auth_nonce_acceptable(nonce, mark) ? "bad signature"
+                                                  : "nonce outside the window",
+               (unsigned long long)nonce, (unsigned long long)mark);
         fflush(stdout);
-        return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+        return BLE_REFUSED_SIGNED_WRITE;
     }
 
     secrets_note_nonce(nonce);
@@ -367,7 +389,9 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
         if (slot != NULL) {
             slot->in_use = false;
         }
-        say("disconnected");
+        printf("BLE:   disconnected (reason %d), %d bond(s) stored\n",
+               event->disconnect.reason, bonds_stored());
+        fflush(stdout);
         // The dead-man is not disarmed here on purpose: session/ notices the
         // silence and stops the actuator, exactly as it does for Wi-Fi.
         advertise();                        // always be findable again
@@ -382,13 +406,21 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
         }
         break;
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0) {
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        // Encrypted with its bond already: iOS reacting to a refused write
+        // (ATT 0x05, every nonce probe). Replacing the bond here and failing
+        // the new pairing left the phone bonded and the dock not (spec 005 G8).
+        if (!ble_repeat_pairing_replaces_bond(desc.sec_state.encrypted)) {
+            say("bonded phone asked to pair again on an encrypted link -- bond kept");
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
         // A phone that forgot the dock pairs again. Drop the old bond and let
         // it: bonding only buys link encryption -- commands still need the
         // device key's signature, which only the pairing window hands out.
-        struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
-            ble_store_util_delete_peer(&desc.peer_id_addr);
-        }
+        ble_store_util_delete_peer(&desc.peer_id_addr);
         say("known phone is pairing again -- old bond replaced");
         return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
@@ -398,17 +430,23 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
         // resolve to the identity the key is stored under.
         struct ble_gap_conn_desc d;
         const int found = ble_gap_conn_find(event->enc_change.conn_handle, &d);
-        printf("BLE:   %s (status %d), peer ota type %d id type %d, bonded %d\n",
+        printf("BLE:   %s (status %d), peer ota type %d id type %d, bonded %d, %d bond(s) stored\n",
                event->enc_change.status == 0 ? "link encrypted" : "encryption failed",
                event->enc_change.status,
                found == 0 ? d.peer_ota_addr.type : -1,
                found == 0 ? d.peer_id_addr.type : -1,
-               found == 0 ? d.sec_state.bonded : -1);
+               found == 0 ? d.sec_state.bonded : -1,
+               bonds_stored());
         fflush(stdout);
         break;
     }
     case BLE_GAP_EVENT_IDENTITY_RESOLVED:
         say("peer identity resolved");
+        break;
+    case BLE_GAP_EVENT_PARING_COMPLETE:            // NimBLE's spelling
+        printf("BLE:   pairing complete (status %d), %d bond(s) stored\n",
+               event->pairing_complete.status, bonds_stored());
+        fflush(stdout);
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
         advertise();
@@ -469,9 +507,7 @@ static void on_sync(void)
              addr[1], addr[0]);
     ble_svc_gap_device_name_set(s_name);
 
-    int bonds = 0;
-    ble_store_util_count(BLE_STORE_OBJ_TYPE_OUR_SEC, &bonds);
-    printf("BLE:   %d bond(s) loaded\n", bonds);
+    printf("BLE:   %d bond(s) loaded\n", bonds_stored());
     printf("BLE:   advertising as \"%s\" -- press P to open pairing\n", s_name);
     fflush(stdout);
     advertise();

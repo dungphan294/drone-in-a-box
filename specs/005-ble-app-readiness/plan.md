@@ -88,3 +88,8 @@ HANDOVER, else REFUSE" whatever the offset; status always renders fresh.
   It comes from NimBLE's own startup and appears with or without an extra
   store init. The dock uses its public address, not a resolvable private one,
   so its IRK is not what phones use to find it. Recorded, not fixed.
+- **Refusal code `0x80` (FR-8, from bench finding G9).** `BLE_REFUSED_SIGNED_WRITE`
+  in `ble_link.c`, `_Static_assert`ed into `0x80`–`0x9F`. Shipped together with
+  box-app spec 002's FR-8 amendment, which accepts `0x80` and keeps `0x05`.
+- **Bench diagnostics kept:** the bond count on boot, pairing complete,
+  encryption change and disconnect; nonce and mark on a refused write.

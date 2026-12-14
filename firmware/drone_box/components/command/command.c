@@ -251,3 +251,8 @@ bool ble_status_render_fresh(uint16_t offset, bool have_snapshot)
 {
     return offset == 0 || !have_snapshot;
 }
+
+bool ble_repeat_pairing_replaces_bond(bool link_encrypted)
+{
+    return !link_encrypted;
+}
