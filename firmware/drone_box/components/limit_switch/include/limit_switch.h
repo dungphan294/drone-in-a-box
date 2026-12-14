@@ -1,20 +1,19 @@
 // The limit switch driver layer: owns three GPIO inputs and nothing else.
 //
-// Ported from ../../LimitSwitchMotor/LimitSwitchMotor.ino, which latched an
-// interrupt flag per switch and stopped the motor from loop(). The wiring is
-// the same (normally-closed, C to GND, internal pull-up), but this version
-// polls from an esp_timer instead of using GPIO interrupts:
+// Ported from ../../LimitSwitchMotor/LimitSwitchMotor.ino, the reference this
+// must match (specs/002-limit-switch-parity). Same wiring -- normally closed,
+// C to GND, NC to the pin, internal pull-up, HIGH means pressed -- and the same
+// detection: a rising-edge interrupt per switch, like the sketch's
+// attachInterrupt(..., RISING).
 //
-//   * Stopping a motor takes the controller's lock, prints, and writes LEDC and
-//     GPIO registers -- none of which belongs in an ISR, and an ISR would only
-//     have set a flag for a task to act on anyway.
-//   * A level-triggered poll cannot miss a switch that was already pressed when
-//     a motor started, which an edge interrupt can.
+// The sketch's ISR only sets a flag and loop() does the stopping. Here the ISR
+// only sets a task-notify bit and a dedicated task does the calling, for the
+// same reason: stopping a motor takes a lock, writes LEDC and prints, none of
+// which belongs in an ISR.
 //
-// What a switch *means* -- which motor, which direction -- is not decided here.
-// This component reports "pressed" and the owner of the motors acts on it. That
-// is `controller`, the one place every command passes through, so a limit stop
-// can never interleave with a command arriving on another task.
+// What a switch *means* -- which motor, which direction, whether it stays
+// blocked -- is not decided here. `controller`, the one place every command
+// passes through, decides and acts.
 #pragma once
 
 #include <stdbool.h>
@@ -22,26 +21,24 @@
 #include "board_config.h"
 
 typedef enum {
-    LIMIT_RETRACT,       // the actuator's end of travel while retracting
-    LIMIT_STEPPER_CCW,   // the stepper's end of travel while turning counter-clockwise
-    LIMIT_STEPPER_CW,    // ... and clockwise
+    LIMIT_ACTUATOR,      // GPIO9: the actuator, driven on BOARD_LIMIT_ACTUATOR_GUARDS_PIN
+    LIMIT_STEPPER_CCW,   // GPIO10: the stepper, turning counter-clockwise (sketch "forward")
+    LIMIT_STEPPER_CW,    // GPIO11: the stepper, turning clockwise (sketch "backward")
     LIMIT_COUNT,
 } limit_id_t;
 
-// Called from the esp_timer task on every poll in which `which` reads pressed,
-// not only on the transition. Level-triggered so a motor started against a
-// switch -- by a race, or by a code path that forgot to check -- is stopped on
-// the next poll instead of running until someone presses stop. The callee is
-// expected to be cheap when there is nothing to do: it runs every
-// BOARD_LIMIT_POLL_MS for as long as the switch stays pressed.
+// Called from the limit task once per rising edge -- switch released to
+// pressed, or one bounce of a contact. The callee must be idempotent: a
+// bouncing contact calls it several times for one press.
 typedef void (*limit_switch_cb_t)(limit_id_t which);
 
-// Configure the pins and start polling. Safe to call before any motor can run.
+// Configure the pins, start the limit task and enable the interrupts. Safe to
+// call before any motor can run.
 void limit_switch_init(limit_switch_cb_t on_pressed);
 
-// Read the pin now, not the last polled value, so a start-up check sees the
-// switch as it is this instant.
+// Read the pin now: the sketch's `digitalRead(...) == HIGH` check that refuses
+// a start toward a switch already pressed.
 bool limit_switch_pressed(limit_id_t which);
 
-// "retract" / "stepper-ccw" / "stepper-cw", for logs and replies.
+// "actuator" / "stepper-ccw" / "stepper-cw", for logs and replies.
 const char *limit_switch_name(limit_id_t which);

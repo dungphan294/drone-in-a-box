@@ -3,7 +3,7 @@
 // These run on the development machine, not the ESP32-S3. They cover the parts
 // of the firmware that can be got wrong by reasoning rather than by wiring:
 // the parse table, the stall-floor clamp, the LEDC full-scale correction and
-// level bounds. Test IDs match the table in README.md.
+// limit-switch latch. Test IDs match the table in README.md.
 
 #include <string.h>
 
@@ -31,13 +31,8 @@ static void test_parse_directions(void)
     assert_cmd('s', CMD_DIRECTION, 's');
 }
 
-static void test_parse_levels_and_modes(void)
+static void test_parse_modes(void)
 {
-    assert_cmd('h', CMD_LEVEL_END,    'h');
-    assert_cmd('t', CMD_LEVEL_END,    't');
-    assert_cmd('+', CMD_LEVEL_STEP,   +1);
-    assert_cmd('-', CMD_LEVEL_STEP,   -1);
-    assert_cmd('p', CMD_LEVEL_SHOW,    0);
     assert_cmd('d', CMD_DECAY_TOGGLE,  0);
     assert_cmd('A', CMD_RAW_HOLD,     'A');
     assert_cmd('B', CMD_RAW_HOLD,     'B');
@@ -70,6 +65,12 @@ static void test_parse_ignores_noise(void)
     assert_cmd('m',  CMD_IGNORE, 0);
     assert_cmd('E',  CMD_IGNORE, 0);        // case matters: 'E' is not 'e'
     assert_cmd(0x00, CMD_IGNORE, 0);
+    // The position commands are gone: extend, retract and stop only (spec 002).
+    assert_cmd('h',  CMD_IGNORE, 0);
+    assert_cmd('t',  CMD_IGNORE, 0);
+    assert_cmd('+',  CMD_IGNORE, 0);
+    assert_cmd('-',  CMD_IGNORE, 0);
+    assert_cmd('p',  CMD_IGNORE, 0);
     assert_cmd(0xFF, CMD_IGNORE, 0);
 }
 
@@ -96,10 +97,6 @@ static void test_actuator_commands_are_recognised(void)
 {
     TEST_ASSERT_TRUE(energises_actuator('e'));      // jog extend
     TEST_ASSERT_TRUE(energises_actuator('r'));      // jog retract
-    TEST_ASSERT_TRUE(energises_actuator('h'));      // home
-    TEST_ASSERT_TRUE(energises_actuator('t'));      // top
-    TEST_ASSERT_TRUE(energises_actuator('+'));      // one level
-    TEST_ASSERT_TRUE(energises_actuator('-'));
     TEST_ASSERT_TRUE(energises_actuator('A'));      // raw hold drives a pin
     TEST_ASSERT_TRUE(energises_actuator('B'));
 }
@@ -109,7 +106,6 @@ static void test_stop_and_queries_are_never_blocked(void)
     // The whole point of the predicate: stop must pass the interlock gate, or
     // a running stepper would make the actuator's own STOP unreachable.
     TEST_ASSERT_FALSE(energises_actuator('s'));
-    TEST_ASSERT_FALSE(energises_actuator('p'));     // level query
     TEST_ASSERT_FALSE(energises_actuator('d'));     // decay toggle, no drive
     TEST_ASSERT_FALSE(energises_actuator('5'));     // speed only
     TEST_ASSERT_FALSE(energises_actuator('0'));
@@ -207,24 +203,6 @@ static void test_duty_never_exceeds_full_scale(void)
 }
 
 // ---------------------------------------------------------------------------
-// U11-U12: level bounds
-// ---------------------------------------------------------------------------
-
-static void test_level_steps_inside_range(void)
-{
-    TEST_ASSERT_TRUE(level_step_valid(0, +1, 5));
-    TEST_ASSERT_TRUE(level_step_valid(4, +1, 5));
-    TEST_ASSERT_TRUE(level_step_valid(5, -1, 5));
-    TEST_ASSERT_TRUE(level_step_valid(1, -1, 5));
-}
-
-static void test_level_steps_refuse_past_the_ends(void)
-{
-    TEST_ASSERT_FALSE(level_step_valid(5, +1, 5));   // past full extension
-    TEST_ASSERT_FALSE(level_step_valid(0, -1, 5));   // past full retraction
-}
-
-// ---------------------------------------------------------------------------
 // U14-U16: URL decoding -- regression for the Step + button
 // ---------------------------------------------------------------------------
 
@@ -244,7 +222,6 @@ static void test_decode_plus_reaches_the_parser(void)
     char out[8];
     command_url_decode("%2B", out, sizeof(out));
     TEST_ASSERT_EQUAL_CHAR('+', out[0]);
-    assert_cmd((uint8_t)out[0], CMD_LEVEL_STEP, +1);
 }
 
 static void test_decode_handles_ordinary_values(void)
@@ -274,12 +251,208 @@ static void test_decode_is_robust_to_junk(void)
     TEST_ASSERT_EQUAL_size_t(0, command_url_decode("abc", none, 0));
 }
 
+// ---------------------------------------------------------------------------
+// U20-U26: limit switches -- LimitSwitchMotor.ino parity and the latch (spec 002)
+// ---------------------------------------------------------------------------
+
+static motion_t motion_of(uint8_t c)
+{
+    return command_motion(command_parse(c));
+}
+
+static void test_motion_per_command(void)
+{
+    TEST_ASSERT_EQUAL_INT(MOTION_ACTUATOR_A,  motion_of('e'));
+    TEST_ASSERT_EQUAL_INT(MOTION_ACTUATOR_B,  motion_of('r'));
+    TEST_ASSERT_EQUAL_INT(MOTION_ACTUATOR_A,  motion_of('A'));
+    TEST_ASSERT_EQUAL_INT(MOTION_ACTUATOR_B,  motion_of('B'));
+    TEST_ASSERT_EQUAL_INT(MOTION_STEPPER_CW,  motion_of('c'));
+    TEST_ASSERT_EQUAL_INT(MOTION_STEPPER_CCW, motion_of('w'));
+    TEST_ASSERT_EQUAL_INT(MOTION_NONE, motion_of('s'));    // stop is never a motion
+    TEST_ASSERT_EQUAL_INT(MOTION_NONE, motion_of('f'));
+    TEST_ASSERT_EQUAL_INT(MOTION_NONE, motion_of('7'));    // speed key
+    TEST_ASSERT_EQUAL_INT(MOTION_NONE, motion_of('d'));
+}
+
+static void test_motion_from_duties(void)
+{
+    TEST_ASSERT_EQUAL_INT(MOTION_ACTUATOR_A, actuator_motion_from_duties(256, 0));
+    TEST_ASSERT_EQUAL_INT(MOTION_ACTUATOR_A, actuator_motion_from_duties(256, 127)); // fast decay
+    TEST_ASSERT_EQUAL_INT(MOTION_ACTUATOR_B, actuator_motion_from_duties(0, 256));   // raw B
+    TEST_ASSERT_EQUAL_INT(MOTION_NONE,       actuator_motion_from_duties(0, 0));
+    TEST_ASSERT_EQUAL_INT(MOTION_NONE,       actuator_motion_from_duties(256, 256)); // brake
+}
+
+static void test_guard_follows_the_pin(void)
+{
+    TEST_ASSERT_EQUAL_INT(MOTION_ACTUATOR_A, limit_guarded_actuator_motion(4, 4, 5));
+    TEST_ASSERT_EQUAL_INT(MOTION_ACTUATOR_B, limit_guarded_actuator_motion(4, 5, 4));
+    TEST_ASSERT_EQUAL_INT(MOTION_NONE,       limit_guarded_actuator_motion(9, 5, 4));
+    TEST_ASSERT_EQUAL_INT(MOTION_NONE,       limit_guarded_actuator_motion(4, 4, 4));
+}
+
+// In the sketch the GPIO9 switch stops PWM_DOWN, GPIO4. With this board's pins
+// that is input B: 'r' and raw 'B'. 'e' backs off the switch and is never blocked.
+static void test_board_switch_guards_the_gpio4_drive(void)
+{
+    const motion_t guarded = limit_guarded_actuator_motion(BOARD_LIMIT_ACTUATOR_GUARDS_PIN,
+                                                           BOARD_ACTUATOR_PIN_A,
+                                                           BOARD_ACTUATOR_PIN_B);
+    TEST_ASSERT_EQUAL_INT(4, BOARD_LIMIT_ACTUATOR_GUARDS_PIN);
+    TEST_ASSERT_EQUAL_INT(guarded, motion_of('r'));
+    TEST_ASSERT_EQUAL_INT(guarded, motion_of('B'));
+    TEST_ASSERT_NOT_EQUAL(guarded, motion_of('e'));
+    TEST_ASSERT_NOT_EQUAL(guarded, motion_of('A'));
+    TEST_ASSERT_EQUAL_INT(9,  BOARD_LIMIT_ACTUATOR_PIN);       // the sketch's LIMIT_PIN
+    TEST_ASSERT_EQUAL_INT(10, BOARD_LIMIT_STEPPER_CCW_PIN);    // STEPPER_FWD_LIMIT_PIN
+    TEST_ASSERT_EQUAL_INT(11, BOARD_LIMIT_STEPPER_CW_PIN);     // STEPPER_BWD_LIMIT_PIN
+}
+
+static void test_pressed_switch_blocks_only_its_motion(void)
+{
+    limit_latch_t l = {0};
+    TEST_ASSERT_FALSE(limit_allows(&l, MOTION_ACTUATOR_B, true));
+    TEST_ASSERT_TRUE(limit_allows(&l, MOTION_ACTUATOR_B, false));
+    TEST_ASSERT_TRUE(limit_allows(&l, MOTION_NONE, true));          // stop always passes
+}
+
+// THE regression for "it must not go further even if the user forces it".
+// The old rule blocked only while the switch read pressed, so once the
+// mechanism eased off the switch the same key drove it further.
+static void test_trip_stays_blocked_after_the_switch_releases(void)
+{
+    limit_latch_t l = {0};
+    limit_latch_trip(&l, MOTION_ACTUATOR_B);
+    for (int attempt = 0; attempt < 50; attempt++) {                // insisting changes nothing
+        TEST_ASSERT_FALSE(limit_allows(&l, MOTION_ACTUATOR_B, false));
+    }
+    limit_latch_started(&l, MOTION_ACTUATOR_B);                     // same way: no release
+    limit_latch_started(&l, MOTION_STEPPER_CW);                     // other motor: no release
+    limit_latch_started(&l, MOTION_NONE);                           // stop: no release
+    TEST_ASSERT_FALSE(limit_allows(&l, MOTION_ACTUATOR_B, false));
+    TEST_ASSERT_TRUE(limit_allows(&l, MOTION_ACTUATOR_A, false));   // the way off is open
+    TEST_ASSERT_TRUE(limit_allows(&l, MOTION_STEPPER_CCW, false));  // other switches untouched
+}
+
+static void test_moving_the_other_way_releases_the_trip(void)
+{
+    limit_latch_t l = {0};
+    limit_latch_trip(&l, MOTION_ACTUATOR_B);
+    limit_latch_trip(&l, MOTION_STEPPER_CCW);
+    limit_latch_started(&l, MOTION_ACTUATOR_A);
+    TEST_ASSERT_TRUE(limit_allows(&l, MOTION_ACTUATOR_B, false));
+    TEST_ASSERT_FALSE(limit_allows(&l, MOTION_STEPPER_CCW, false)); // still its own
+    limit_latch_started(&l, MOTION_STEPPER_CW);
+    TEST_ASSERT_TRUE(limit_allows(&l, MOTION_STEPPER_CCW, false));
+    TEST_ASSERT_FALSE(limit_allows(&l, MOTION_STEPPER_CCW, true));  // but not while pressed
+}
+
+// ---------------------------------------------------------------------------
+// U27-U28: roof-up auto-stop timer (spec 003)
+// ---------------------------------------------------------------------------
+
+static void test_roof_up_timeout_scales_with_speed(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(12000, roof_up_timeout_ms(10000, 100, 20));
+    TEST_ASSERT_EQUAL_UINT32(24000, roof_up_timeout_ms(10000, 50, 20));   // half speed, twice as long
+    TEST_ASSERT_EQUAL_UINT32(24000, roof_up_timeout_ms(10000, 10, 20));   // clamped up to the floor
+    TEST_ASSERT_EQUAL_UINT32(10000, roof_up_timeout_ms(10000, 100, 0));
+    TEST_ASSERT_EQUAL_UINT32(10000, roof_up_timeout_ms(10000, 100, -5));  // a margin never shortens it
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, roof_up_timeout_ms(UINT32_MAX, 50, 20));
+    // Never shorter than the stroke at any usable speed.
+    for (int pct = 0; pct <= 100; pct++) {
+        TEST_ASSERT_GREATER_OR_EQUAL_UINT32(10000, roof_up_timeout_ms(10000, pct, 20));
+    }
+}
+
+// The timer belongs on the end with no GPIO switch: the opposite of the GPIO9
+// guard, by pin. On this board that is 'e' and raw 'A', never 'r' or 'B'.
+static void test_roof_up_timer_is_on_the_unswitched_end(void)
+{
+    const motion_t timed = motion_opposite(
+        limit_guarded_actuator_motion(BOARD_LIMIT_ACTUATOR_GUARDS_PIN,
+                                      BOARD_ACTUATOR_PIN_A, BOARD_ACTUATOR_PIN_B));
+    TEST_ASSERT_EQUAL_INT(motion_of('e'), timed);
+    TEST_ASSERT_EQUAL_INT(motion_of('A'), timed);
+    TEST_ASSERT_NOT_EQUAL(motion_of('r'), timed);
+    TEST_ASSERT_NOT_EQUAL(motion_of('B'), timed);
+}
+
+// ---------------------------------------------------------------------------
+// U29-U34: roof-up from current (spec 004)
+// ---------------------------------------------------------------------------
+
+static const roof_up_params_t P = {
+    .blank_ms = 500, .run_ma = 600, .stop_ma = 250, .settle_ms = 300, .fault_mv = 2000,
+};
+
+// Feed `n` readings of `ma`, 32 ms apart; return the last event.
+static roof_up_event_t feed_n(roof_up_detector_t *d, int n, uint32_t ma)
+{
+    roof_up_event_t e = ROOF_UP_NONE;
+    for (int i = 0; i < n; i++) {
+        e = roof_up_detector_feed(d, 32, ma, ma * 680 / 8500, &P);
+    }
+    return e;
+}
+
+static void test_is_voltage_to_motor_current(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(1000,  is_mv_to_motor_ma(80, 680, 8500));    // 1 A -> 80 mV
+    TEST_ASSERT_EQUAL_UINT32(12500, is_mv_to_motor_ma(1000, 680, 8500));
+    TEST_ASSERT_EQUAL_UINT32(0,     is_mv_to_motor_ma(0, 680, 8500));
+    TEST_ASSERT_EQUAL_UINT32(0,     is_mv_to_motor_ma(500, 0, 8500));     // no divide by zero
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, is_mv_to_motor_ma(UINT32_MAX, 1, 8500));
+}
+
+// The roof reaches the top: running current, then it collapses and stays low.
+static void test_current_drop_after_running_is_roof_up(void)
+{
+    roof_up_detector_t d; roof_up_detector_reset(&d);
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE,    feed_n(&d, 40, 2000));   // ~1.3 s running at 2 A
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE,    feed_n(&d, 9, 20));      // 288 ms low: not yet
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_REACHED, feed_n(&d, 1, 20));      // 320 ms low: up
+}
+
+// THE false-stop guard: a loose IS wire reads 0 from the start. Never "up".
+static void test_no_running_current_never_claims_roof_up(void)
+{
+    roof_up_detector_t d; roof_up_detector_reset(&d);
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE, feed_n(&d, 500, 0));        // 16 s of nothing
+}
+
+static void test_blanking_ignores_low_start(void)
+{
+    roof_up_detector_t d; roof_up_detector_reset(&d);
+    feed_n(&d, 1, 3000);                                            // inrush, inside blanking
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE, feed_n(&d, 14, 20));        // low, but all inside 500 ms
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE, feed_n(&d, 9, 20));         // settle starts after blanking
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_REACHED, feed_n(&d, 1, 20));
+}
+
+static void test_short_dip_or_mid_current_is_not_roof_up(void)
+{
+    roof_up_detector_t d; roof_up_detector_reset(&d);
+    feed_n(&d, 40, 2000);
+    feed_n(&d, 5, 20);                                              // 160 ms dip
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE, feed_n(&d, 1, 2000));       // back up: settle restarts
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE, feed_n(&d, 9, 20));
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE, feed_n(&d, 100, 400));      // between thresholds: never
+}
+
+static void test_fault_level_is_a_fault_at_any_time(void)
+{
+    roof_up_detector_t d; roof_up_detector_reset(&d);
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_FAULT, roof_up_detector_feed(&d, 32, 0, 2500, &P));
+    TEST_ASSERT_EQUAL_INT(ROOF_UP_NONE,  roof_up_detector_feed(&d, 32, 0, 1999, &P));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
 
     RUN_TEST(test_parse_directions);
-    RUN_TEST(test_parse_levels_and_modes);
+    RUN_TEST(test_parse_modes);
     RUN_TEST(test_parse_digits);
     RUN_TEST(test_parse_ignores_noise);
 
@@ -296,12 +469,26 @@ int main(void)
     RUN_TEST(test_duty_applies_the_clamp);
     RUN_TEST(test_duty_never_exceeds_full_scale);
 
-    RUN_TEST(test_level_steps_inside_range);
-    RUN_TEST(test_level_steps_refuse_past_the_ends);
 
     RUN_TEST(test_decode_plus_reaches_the_parser);
     RUN_TEST(test_decode_handles_ordinary_values);
     RUN_TEST(test_decode_is_robust_to_junk);
+
+    RUN_TEST(test_motion_per_command);
+    RUN_TEST(test_motion_from_duties);
+    RUN_TEST(test_guard_follows_the_pin);
+    RUN_TEST(test_board_switch_guards_the_gpio4_drive);
+    RUN_TEST(test_pressed_switch_blocks_only_its_motion);
+    RUN_TEST(test_trip_stays_blocked_after_the_switch_releases);
+    RUN_TEST(test_moving_the_other_way_releases_the_trip);
+    RUN_TEST(test_roof_up_timeout_scales_with_speed);
+    RUN_TEST(test_roof_up_timer_is_on_the_unswitched_end);
+    RUN_TEST(test_is_voltage_to_motor_current);
+    RUN_TEST(test_current_drop_after_running_is_roof_up);
+    RUN_TEST(test_no_running_current_never_claims_roof_up);
+    RUN_TEST(test_blanking_ignores_low_start);
+    RUN_TEST(test_short_dip_or_mid_current_is_not_roof_up);
+    RUN_TEST(test_fault_level_is_a_fault_at_any_time);
 
     return UNITY_END();
 }

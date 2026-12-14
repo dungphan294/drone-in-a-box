@@ -314,10 +314,8 @@ static esp_err_t scan_get(httpd_req_t *req)
     // SESSION_TIMEOUT_MS -- so running one while either motor is energised
     // would have the dead-man stop it mid-move. Refuse instead.
     //
-    // The test is actuator_direction(), not the "moving" field of the status
-    // JSON: that one is positioner_moving(), which covers a timed move but not
-    // a manual jog, while actuator_direction() is what session.c's own watchdog
-    // looks at. Those have to agree, or this endpoint would wave through
+    // The test is actuator_direction() because that is what session.c's own
+    // watchdog looks at. Those have to agree, or this endpoint would wave through
     // exactly the case the watchdog then punishes -- which is also why the
     // stepper is tested here: session.c's tick watches it too.
     //

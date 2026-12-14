@@ -20,10 +20,11 @@
 #pragma once
 
 // ===========================================================================
-// Actuator: ZK-5AD driver outputs
+// Actuator: BTS7960 (IBT-2) driver inputs
 // ===========================================================================
-// Wiring: BOARD_ACTUATOR_PIN_A -> driver D3, BOARD_ACTUATOR_PIN_B -> driver D2,
-// ESP32 GND -> driver GND. (A is "extend", B is "retract"; the wires are the
+// Wiring: BOARD_ACTUATOR_PIN_A -> RPWM, BOARD_ACTUATOR_PIN_B -> LPWM, R_EN and
+// L_EN tied high, ESP32 GND -> driver GND. (Earlier builds drove a ZK-5AD on
+// D3/D2 with the same two pins.) (A is "extend", B is "retract"; the wires are the
 // same as they always were, but the mechanism turned out to be built the other
 // way round, so the two pin numbers below were swapped rather than the wires.) Both pins are driven by LEDC; which direction is
 // "extend" is decided by which one carries the duty, in actuator.c.
@@ -70,7 +71,7 @@
 
 // Rotation speed while the stepper is on. Together with the line above this
 // sets the step interval (60 s / steps / rpm), so raising either shortens the
-// timer period: at 200 and 250 that is 1200 us (it was 3000 us at 100 rpm;
+// timer period: at 200 and 200 that is 1500 us (it was 3000 us at 100 rpm;
 // ../StepperMotorTest.ino ran at 100). Push it
 // far enough and the motor loses torque and then skips steps -- there is no
 // feedback to notice, so increase it only against a motor you can watch.
@@ -85,30 +86,35 @@
 // same as a pressed switch, so a broken switch stops the motor instead of
 // letting it run into the end of its travel.
 //
-// Each is named for the motion it stops, not for where it sits, because that
-// is the one thing the firmware has to get right:
+// The reference is ../LimitSwitchMotor/LimitSwitchMotor.ino, tested on the
+// dock, and it is defined by pins -- key names have changed meaning during the
+// project, pins have not. See specs/002-limit-switch-parity.
 //
-//   RETRACT  stops the actuator while it retracts -- the "down" end in
-//            ../LimitSwitchMotor.ino, which is the motion on GPIO4 (D2).
-//            Extending away from it is always allowed.
-//   STEPPER_CCW / STEPPER_CW  stop the stepper while it turns that way.
-//            ../LimitSwitchMotor.ino called these "forward" and "backward";
-//            forward walked the phase table backwards, which is
-//            counter-clockwise in stepper_motor.h. That holds only if the coils
-//            are wired as they were for that sketch -- check it on the bench
-//            before trusting it (press 'w', hold the CCW switch).
+//   ACTUATOR  GPIO9. Stops the actuator while it is driven on the output named
+//             by BOARD_LIMIT_ACTUATOR_GUARDS_PIN -- GPIO4, the sketch's
+//             PWM_DOWN. The firmware works out from the two
+//             BOARD_ACTUATOR_PIN_* values which key that is (today 'r' and the
+//             'B' raw hold), so swapping those pins moves the guard with the
+//             pin. The GPIO5 end has no GPIO switch, as in the sketch.
+//   STEPPER_CCW / STEPPER_CW  GPIO10 / GPIO11. Stop the stepper while it turns
+//             that way. The sketch's "forward" (-1) walks the phase table
+//             backwards, which is counter-clockwise ('w') in stepper_motor.h;
+//             "backward" (+1) is clockwise ('c'). Check on the bench: press
+//             'w', press the GPIO10 switch, the stepper must stop.
+//
+// Once a switch has stopped a motion, that motion stays refused -- even after
+// the switch releases, however often it is asked -- until the motor has
+// started the other way. A reboot clears that; a still-pressed switch is then
+// refused by its level.
 //
 // GPIO9-11 are free on the DevKitC and clear of the flash/PSRAM and USB pins.
-// GPIO9/10 are ADC1 channels; that only matters if position feedback goes in.
-#define BOARD_LIMIT_RETRACT_PIN      9
+#define BOARD_LIMIT_ACTUATOR_PIN         9
+#define BOARD_LIMIT_ACTUATOR_GUARDS_PIN  4
 #define BOARD_LIMIT_STEPPER_CCW_PIN  10
 #define BOARD_LIMIT_STEPPER_CW_PIN   11
 
-// How often the switches are read. This bounds how far a motor runs past a
-// switch: at 5 ms the stepper (1.2 ms/step at 250 rpm) overshoots by about
-// four steps. Raise it only if the polling shows up in profiling -- it is three
-// GPIO reads.
-#define BOARD_LIMIT_POLL_MS          5
+// Switches are caught by a rising-edge interrupt (released -> pressed), like
+// the sketch's attachInterrupt(..., RISING), so there is no poll interval.
 
 // ===========================================================================
 // Pairing button
@@ -187,28 +193,52 @@
     0x7c, 0x4b, 0x1e, 0x9a, 0x20, 0x8c, 0x6d, 0x5f
 
 // ===========================================================================
-// Mechanics: stroke, levels, speed
+// Actuator speed
 // ===========================================================================
-// MEASURE BOARD_TRAVEL_MS ON YOUR ACTUATOR before the level commands mean
-// anything: press 'h' to home, then time 't' with a stopwatch. The value here
-// is a placeholder and every level depends on it.
+// There is no position control: the actuator runs in the direction commanded
+// until STOP or until a limit switch stops it (see "Limit switches" above).
 //
-// There is no position feedback on this rig, so level is dead-reckoned from
-// how long the actuator has run. That is only valid when every timed move runs
-// BOARD_STEP_SPEED_PCT from a known datum, which homing establishes.
-#define BOARD_TRAVEL_MS         10000
-#define BOARD_LEVELS            5
-#define BOARD_STEP_SPEED_PCT    100
-
-// Overtravel into the end stop when homing, as a percentage of a full stroke.
-// 130 means "run 30% longer than the stroke", which absorbs an unknown
-// starting position and any error in BOARD_TRAVEL_MS.
-#define BOARD_HOME_OVERTRAVEL_PCT  130
-
 // Below this the actuator stalls and buzzes instead of moving, so the command
 // layer clamps every requested speed up to it. Measure it the same way: jog
 // down until the motion stops being reliable.
 #define BOARD_SPEED_MIN_PCT     50
+
+// Roof-up auto-stop (specs/003-roof-up-end-signal). The roof-up end has no GPIO
+// switch: the actuator's built-in switch cuts the motor there, but the firmware
+// would keep driving the pin and the interlock would refuse the stepper. So
+// after a full stroke's time (scaled by speed, plus a margin) the firmware
+// stops driving by itself.
+//
+// MEASURE BOARD_ROOF_UP_MS ON THE DOCK: time the roof from fully down to fully
+// up at 100 % speed. 10000 is a placeholder. Too short stops the roof below the
+// top and frees the stepper early; too long only delays the handover.
+#define BOARD_ROOF_UP_MS          10000
+#define BOARD_ROOF_UP_MARGIN_PCT  20
+
+// Roof-up detection from current (specs/004-roof-up-current-sense). The driver
+// is a BTS7960: its R_IS pin sources the R high side's current / K_ILIS. The
+// roof-up drive is on RPWM (GPIO5), so R_IS carries it. Wiring:
+//   R_IS -- 680R -- GND, and R_IS -- 10k -- GPIO1, with 1uF from GPIO1 to GND.
+// L_IS is not connected. GPIO1 is ADC1_CH0: ADC2 is unusable while Wi-Fi runs.
+//
+// The roof is "up" when, after the blanking time, real running current has been
+// seen and the current then stays below STOP_MA for SETTLE_MS: the actuator's
+// built-in switch has opened. The spec-003 timer above stays as the fallback.
+//
+// RUN_MA and STOP_MA are PLACEHOLDERS: read the Current row on the web page
+// while the roof goes up, and at the top, then set them between those. If the
+// reading looks about half of what you expect, the IBT-2 may already have a
+// resistor on R_IS: measure R_IS -> GND unpowered and fix SENSE_OHMS.
+#define BOARD_CURRENT_SENSE_PIN    1
+#define BOARD_CURRENT_SENSE_OHMS   680
+#define BOARD_BTS7960_K_ILIS       8500
+#define BOARD_ROOF_UP_BLANK_MS     500
+#define BOARD_ROOF_UP_RUN_MA       600
+#define BOARD_ROOF_UP_STOP_MA      250
+#define BOARD_ROOF_UP_SETTLE_MS    300
+// Above this the IS pin is signalling a BTS7960 fault (overtemperature, short),
+// not load: normal current keeps it under 1 V with 680R.
+#define BOARD_IS_FAULT_MV          2000
 
 // ===========================================================================
 // Safety: the dead-man switch

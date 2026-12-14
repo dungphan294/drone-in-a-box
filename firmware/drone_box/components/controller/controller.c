@@ -6,20 +6,22 @@
 
 #include "command.h"
 #include "limit_switch.h"
+#include "current_sense.h"
+#include "esp_err.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "secrets.h"
 #include "actuator.h"
-#include "positioner.h"
 #include "stepper_motor.h"
 
 static char s_last_event[CONTROLLER_REPLY_MAX] = "ready";
 
-// One lock for every path that changes the actuator or the positioner.
+// One lock for every path that changes a motor or the limit latch.
 //
-// Four tasks get here: the HTTP server, BLE, the serial console, and the
-// esp_timer task (a timed move finishing, the dead-man firing). Without a lock
-// a move finishing while a command arrives could interleave -- the timer
+// Five tasks get here: the HTTP server, BLE, the serial console, the limit
+// task (a switch tripping) and the esp_timer task (the dead-man firing).
+// Without a lock a stop arriving while a command is applied could interleave -- the timer
 // stopping an actuator that a jog had just started, or one channel written by each
 // -- which showed on the bench as control that was "sometimes not stable".
 //
@@ -51,56 +53,76 @@ static void describe_stepper(char *out, size_t n)
     }
 }
 
-static void describe_level(char *out, size_t n)
+// The actuator motion that runs into the GPIO9 switch, decided by pin number
+// at compile time: the sketch stops PWM_DOWN, GPIO4, whatever key drives it.
+#if   BOARD_LIMIT_ACTUATOR_GUARDS_PIN == BOARD_ACTUATOR_PIN_A
+#define GUARDED_ACTUATOR_MOTION  MOTION_ACTUATOR_A
+#define ACTUATOR_AWAY_HINT       "retract (r)"
+#elif BOARD_LIMIT_ACTUATOR_GUARDS_PIN == BOARD_ACTUATOR_PIN_B
+#define GUARDED_ACTUATOR_MOTION  MOTION_ACTUATOR_B
+#define ACTUATOR_AWAY_HINT       "extend (e)"
+#else
+#error "BOARD_LIMIT_ACTUATOR_GUARDS_PIN is neither actuator pin -- fix board_config.h"
+#endif
+
+// The motion each switch stops.
+static const motion_t GUARDS[LIMIT_COUNT] = {
+    [LIMIT_ACTUATOR]    = GUARDED_ACTUATOR_MOTION,
+    [LIMIT_STEPPER_CCW] = MOTION_STEPPER_CCW,
+    [LIMIT_STEPPER_CW]  = MOTION_STEPPER_CW,
+};
+
+// Which motions a switch has stopped and that stay refused until the motor has
+// gone the other way. Changed only under the lock. See limit_allows().
+static limit_latch_t s_latch;
+
+// The switch that stops motion `m`, or LIMIT_COUNT if none does.
+static limit_id_t guard_of(motion_t m)
 {
-    const int level = positioner_level();
-    if (positioner_moving())         snprintf(out, n, "Level: moving...");
-    else if (level == LEVEL_UNKNOWN) snprintf(out, n, "Level: unknown (press h to home)");
-    else                             snprintf(out, n, "Level: %d/%d", level, LEVELS);
+    for (int i = 0; i < LIMIT_COUNT; i++) {
+        if (GUARDS[i] == m) {
+            return (limit_id_t)i;
+        }
+    }
+    return LIMIT_COUNT;
 }
 
-// True when the actuator is being driven in the retract direction. A raw hold
-// of pin B reads direction 's' (see actuator_hold_raw), so the duties settle
-// it: B is the retract input, and only a raw hold leaves it above A at 's'.
-static bool actuator_retracting(void)
+// Is motion `m` under way right now?
+static bool motion_running(motion_t m)
 {
-    const char d = actuator_direction();
-    return d == 'r' || (d == 's' && actuator_duty_b() > actuator_duty_a());
-}
-
-// Is the motion this switch guards under way right now?
-static bool limit_motion_active(limit_id_t which)
-{
-    switch (which) {
-    case LIMIT_RETRACT:     return actuator_retracting();
-    case LIMIT_STEPPER_CCW: return stepper_motor_running() && stepper_motor_dir() == STEPPER_CCW;
-    case LIMIT_STEPPER_CW:  return stepper_motor_running() && stepper_motor_dir() == STEPPER_CW;
-    default:                return false;
+    switch (m) {
+    case MOTION_ACTUATOR_A:
+    case MOTION_ACTUATOR_B:
+        return actuator_motion_from_duties(actuator_duty_a(), actuator_duty_b()) == m;
+    case MOTION_STEPPER_CW:
+        return stepper_motor_running() && stepper_motor_dir() == STEPPER_CW;
+    case MOTION_STEPPER_CCW:
+        return stepper_motor_running() && stepper_motor_dir() == STEPPER_CCW;
+    default:
+        return false;
     }
 }
 
-// Runs in the esp_timer task on every poll in which a switch reads pressed --
-// see limit_switch_cb_t. A pressed switch is the normal resting state at the
-// end of travel, so the common case must cost nothing: the unlocked check
-// bails out when the guarded motion is not under way, and is repeated under
-// the lock before acting because a command may have changed that between.
+// Runs in the limit task on each rising edge of a switch -- the sketch's
+// "if (dir == DOWN && limitHit) actuatorStop()" and its two stepper twins.
+// Acting on the edge, as the sketch acts on its latched flag, means a press of
+// any length is caught. The motion is then latched: it stays refused until the
+// motor has started the other way, however the operator insists.
 static void on_limit(limit_id_t which)
 {
-    if (!limit_motion_active(which)) {
-        return;
-    }
     LOCK();
-    if (limit_motion_active(which)) {
+    const motion_t m = GUARDS[which];
+    if (motion_running(m)) {
         char text[CONTROLLER_REPLY_MAX];
-        if (which == LIMIT_RETRACT) {
-            positioner_limit_reached();
-            actuator_set('s', actuator_speed_pct());
-            snprintf(text, sizeof(text), "Limit: retract switch pressed -- actuator stopped");
+        if (which == LIMIT_ACTUATOR) {
+            actuator_set('s', actuator_speed_pct());    // both inputs low
+            snprintf(text, sizeof(text), "Limit: actuator switch pressed -- actuator stopped");
         } else {
-            stepper_motor_stop();
+            stepper_motor_stop();                       // all four coils low
             snprintf(text, sizeof(text), "Limit: %s switch pressed -- stepper stopped",
                      limit_switch_name(which));
         }
+        limit_latch_trip(&s_latch, m);
         note(text);
         printf("%s\n", text);
         fflush(stdout);
@@ -108,45 +130,186 @@ static void on_limit(limit_id_t which)
     UNLOCK();
 }
 
-// A start toward a pressed switch is refused up front, so the motor never
-// moves at all rather than moving for one poll and being stopped. The poll in
-// on_limit() is the backstop for anything that gets past this.
+// A start toward a switch that is pressed, or that has already stopped this
+// motion, is refused before any pin changes -- the sketch's check in
+// actuatorDown(), stepperForward() and stepperBackward(), made to hold after
+// the switch releases too. Every client arrives here, so this covers serial,
+// web and BLE, and repeating the command only repeats the refusal.
 static bool refused_by_limit(command_t cmd, char *reply, size_t reply_len)
 {
-    limit_id_t which;
-    switch (cmd.kind) {
-    case CMD_DIRECTION:  if (cmd.value != 'r') return false; which = LIMIT_RETRACT; break;
-    case CMD_LEVEL_END:  if (cmd.value != 'h') return false; which = LIMIT_RETRACT; break;
-    case CMD_LEVEL_STEP: if (cmd.value >= 0)   return false; which = LIMIT_RETRACT; break;
-    case CMD_RAW_HOLD:   if (cmd.value != 'B') return false; which = LIMIT_RETRACT; break;
-    case CMD_STEPPER:
-        if      (cmd.value == 'c') which = LIMIT_STEPPER_CW;
-        else if (cmd.value == 'w') which = LIMIT_STEPPER_CCW;
-        else return false;
-        break;
-    default:
+    const motion_t m = command_motion(cmd);
+    const limit_id_t which = guard_of(m);
+    if (which == LIMIT_COUNT) {
+        // No switch guards it. The roof-up end can still be latched, by
+        // current sensing (spec 004); anything else (stop, speed) passes.
+        if (m != MOTION_NONE && !limit_allows(&s_latch, m, false)) {
+            snprintf(reply, reply_len, "Blocked: roof-up reached -- %s to move off it",
+                     GUARDED_ACTUATOR_MOTION == MOTION_ACTUATOR_B ? "retract (r)" : "extend (e)");
+            return true;
+        }
         return false;
     }
-    if (!limit_switch_pressed(which)) {
+    if (limit_allows(&s_latch, m, limit_switch_pressed(which))) {
         return false;
     }
-    snprintf(reply, reply_len, "Blocked: %s limit switch is pressed -- %s",
+    snprintf(reply, reply_len, "Blocked: %s limit reached -- %s to move off it",
              limit_switch_name(which),
-             which == LIMIT_RETRACT ? "extend (e) to move off it"
-                                   : "turn the other way to move off it");
+             which == LIMIT_ACTUATOR ? ACTUATOR_AWAY_HINT : "turn the other way");
     return true;
 }
 
-// Runs in the esp_timer task when a timed move is due to finish.
-static void on_move_due(void)
+// A motion has actually started: its opposite is moving off its switch.
+static void motion_started(command_t cmd)
+{
+    limit_latch_started(&s_latch, command_motion(cmd));
+}
+
+// ---------------------------------------------------------------------------
+// Roof-up auto-stop (specs/003-roof-up-end-signal)
+// ---------------------------------------------------------------------------
+// The end with no GPIO switch is the opposite of the GPIO9 guard -- by pin, so
+// it follows a pin swap the same way. There the actuator's built-in switch
+// cuts the motor, but nothing tells the firmware, which would keep driving the
+// pin and keep the stepper refused. So a full stroke's time after the drive
+// starts, the firmware stops driving by itself.
+#define UNSWITCHED_ACTUATOR_MOTION  (GUARDED_ACTUATOR_MOTION == MOTION_ACTUATOR_A \
+                                     ? MOTION_ACTUATOR_B : MOTION_ACTUATOR_A)
+
+static esp_timer_handle_t s_up_timer;
+static bool               s_up_armed;          // under the lock
+static int64_t            s_up_deadline_us;    // under the lock
+static uint32_t           s_up_length_ms;      // under the lock, for the message
+
+static void up_timer_cancel(void)
+{
+    if (s_up_armed) {
+        esp_timer_stop(s_up_timer);            // ESP_ERR_INVALID_STATE if it already fired: fine
+        s_up_armed = false;
+    }
+}
+
+static roof_up_detector_t s_roof_detector;    // under the lock; see spec 004 below
+
+static void up_timer_arm(int speed_pct)
+{
+    up_timer_cancel();
+    roof_up_detector_reset(&s_roof_detector); // a start or speed change: blank again
+    s_up_length_ms   = roof_up_timeout_ms(BOARD_ROOF_UP_MS, speed_pct, BOARD_ROOF_UP_MARGIN_PCT);
+    s_up_deadline_us = esp_timer_get_time() + (int64_t)s_up_length_ms * 1000;
+    s_up_armed       = true;
+    ESP_ERROR_CHECK(esp_timer_start_once(s_up_timer, (uint64_t)s_up_length_ms * 1000));
+}
+
+// After every command, under the lock: keep the timer in step with the drive.
+// A fresh, full-length timer for anything that starts or re-speeds the
+// roof-up drive; cancelled as soon as the drive is anything else.
+static void up_timer_sync(command_t cmd)
+{
+    if (actuator_motion_from_duties(actuator_duty_a(), actuator_duty_b())
+            != UNSWITCHED_ACTUATOR_MOTION) {
+        up_timer_cancel();
+    } else if (cmd.kind == CMD_RAW_HOLD) {
+        up_timer_arm(100);                     // a raw hold is full scale
+    } else if (cmd.kind == CMD_DIRECTION || cmd.kind == CMD_SPEED) {
+        up_timer_arm(actuator_speed_pct());
+    }
+    // Anything else (decay toggle, a refused stepper key) leaves it running.
+}
+
+// esp_timer task. Waits for the lock, so a command in progress finishes first;
+// then acts only if this is still the current timer -- a re-arm in between
+// moved the deadline, a cancel cleared s_up_armed.
+static void on_up_timer(void *arg)
+{
+    (void)arg;
+    LOCK();
+    if (s_up_armed && esp_timer_get_time() >= s_up_deadline_us
+        && actuator_motion_from_duties(actuator_duty_a(), actuator_duty_b())
+               == UNSWITCHED_ACTUATOR_MOTION) {
+        s_up_armed = false;
+        actuator_set('s', actuator_speed_pct());
+        char text[CONTROLLER_REPLY_MAX];
+        snprintf(text, sizeof(text),
+                 "Up: auto-stop after %lu ms -- roof assumed up, actuator stopped",
+                 (unsigned long)s_up_length_ms);
+        note(text);
+        printf("%s\n", text);
+        fflush(stdout);
+    }
+    UNLOCK();
+}
+
+static uint32_t up_timer_remaining_ms(void)
+{
+    if (!s_up_armed) {
+        return 0;
+    }
+    const int64_t left = s_up_deadline_us - esp_timer_get_time();
+    return left > 0 ? (uint32_t)(left / 1000) : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Roof-up from current (specs/004-roof-up-current-sense)
+// ---------------------------------------------------------------------------
+// The BTS7960's R_IS reports the roof-up drive's current. When the actuator's
+// built-in switch opens at the top, that current collapses while the firmware
+// is still driving: stop, and latch roof-up like a limit switch. The timer
+// above stays as the fallback for when sensing does not see it.
+
+static const roof_up_params_t ROOF_UP_PARAMS = {
+    .blank_ms  = BOARD_ROOF_UP_BLANK_MS,
+    .run_ma    = BOARD_ROOF_UP_RUN_MA,
+    .stop_ma   = BOARD_ROOF_UP_STOP_MA,
+    .settle_ms = BOARD_ROOF_UP_SETTLE_MS,
+    .fault_mv  = BOARD_IS_FAULT_MV,
+};
+
+static uint32_t           s_is_mv;            // under the lock: last reading
+static uint32_t           s_motor_ma;         // under the lock
+static int64_t            s_last_reading_us;  // under the lock
+
+static void stop_actuator_and_say(const char *text)
+{
+    up_timer_cancel();
+    actuator_set('s', actuator_speed_pct());
+    roof_up_detector_reset(&s_roof_detector);
+    note(text);
+    printf("%s\n", text);
+    fflush(stdout);
+}
+
+// Current-sense task, once per ADC frame.
+static void on_current(uint32_t is_mv)
 {
     LOCK();
-    if (positioner_complete()) {
-        char text[CONTROLLER_REPLY_MAX];
-        describe_level(text, sizeof(text));
-        note(text);
-        printf("%s\n", text);               // the serial client is always listening
-        fflush(stdout);
+    const int64_t now = esp_timer_get_time();
+    const uint32_t dt_ms = s_last_reading_us ? (uint32_t)((now - s_last_reading_us) / 1000)
+                                             : CURRENT_SENSE_FRAME_MS;
+    s_last_reading_us = now;
+    s_is_mv    = is_mv;
+    s_motor_ma = is_mv_to_motor_ma(is_mv, BOARD_CURRENT_SENSE_OHMS, BOARD_BTS7960_K_ILIS);
+
+    const motion_t m = actuator_motion_from_duties(actuator_duty_a(), actuator_duty_b());
+    if (m == UNSWITCHED_ACTUATOR_MOTION) {
+        switch (roof_up_detector_feed(&s_roof_detector, dt_ms, s_motor_ma, is_mv,
+                                      &ROOF_UP_PARAMS)) {
+        case ROOF_UP_REACHED:
+            limit_latch_trip(&s_latch, UNSWITCHED_ACTUATOR_MOTION);
+            stop_actuator_and_say("Limit: roof up (current dropped) -- actuator stopped");
+            break;
+        case ROOF_UP_FAULT:
+            stop_actuator_and_say("Driver fault (IS high) -- actuator stopped");
+            break;
+        case ROOF_UP_NONE:
+            break;
+        }
+    } else {
+        // R_IS only sees the R side, but a fault level is a fault whichever way
+        // the actuator is driven.
+        if (m != MOTION_NONE && is_mv >= BOARD_IS_FAULT_MV) {
+            stop_actuator_and_say("Driver fault (IS high) -- actuator stopped");
+        }
+        roof_up_detector_reset(&s_roof_detector);
     }
     UNLOCK();
 }
@@ -157,7 +320,15 @@ void controller_init(void)
     configASSERT(s_lock);
     actuator_init();                        // actuator off before anything can command it
     stepper_motor_init();                   // and the stepper's coils released
-    positioner_init(on_move_due);
+    // The host-tested mapping must agree with the preprocessor's choice.
+    configASSERT(limit_guarded_actuator_motion(BOARD_LIMIT_ACTUATOR_GUARDS_PIN,
+                                               BOARD_ACTUATOR_PIN_A,
+                                               BOARD_ACTUATOR_PIN_B)
+                 == GUARDED_ACTUATOR_MOTION);
+    configASSERT(motion_opposite(GUARDED_ACTUATOR_MOTION) == UNSWITCHED_ACTUATOR_MOTION);
+    const esp_timer_create_args_t up_args = { .callback = on_up_timer, .name = "roof_up" };
+    ESP_ERROR_CHECK(esp_timer_create(&up_args, &s_up_timer));
+    current_sense_init(on_current);
     limit_switch_init(on_limit);            // last: the callback needs everything above
 }
 
@@ -167,6 +338,7 @@ bool controller_handle(uint8_t c, char *reply, size_t reply_len)
 {
     LOCK();
     const bool handled = handle_locked(c, reply, reply_len);
+    up_timer_sync(command_parse(c));
     UNLOCK();
     return handled;
 }
@@ -180,8 +352,8 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
     //
     // Both halves are refusals rather than a silent takeover. A command that
     // stopped the other motor to get its turn would mean a mistyped key could
-    // halt a lift mid-travel, and dead reckoning would be lost with it -- so
-    // the operator is told what is in the way and stops it deliberately.
+    // halt a lift mid-travel -- so the operator is told what is in the way and
+    // stops it deliberately.
     //
     // This gate covers the actuator side for every client at once, because
     // serial, HTTP and BLE all arrive here. The stepper side is in the
@@ -192,9 +364,9 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
         return true;
     }
 
-    // The limit switches: refuse a start toward one that is already pressed.
-    // Only the direction into the switch is refused -- backing off is how it
-    // gets released -- and 's' is never touched.
+    // The limit switches: refuse a start toward one that is pressed or has
+    // stopped this motion. Only the direction into the switch is refused --
+    // backing off is how it gets released -- and 's' is never touched.
     if (refused_by_limit(cmd, reply, reply_len)) {
         note(reply);
         return true;
@@ -203,12 +375,12 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
     switch (cmd.kind) {
 
     case CMD_DIRECTION: {
-        positioner_cancel();                // manual jog: position no longer known
         // STOP means the whole mechanism. An operator reaching for it does not
         // care which motor is turning, and 's' is the key every client's STOP
         // button sends -- including the one the dead-man fires.
         const bool stepper_was_on = (cmd.value == 's') && stepper_motor_stop();
         actuator_set((char)cmd.value, actuator_speed_pct());
+        motion_started(cmd);
 
         char state[CONTROLLER_REPLY_MAX];
         describe_actuator(state, sizeof(state));
@@ -221,15 +393,6 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
     }
 
     case CMD_SPEED:
-        // A timed move only knows where it is because it runs at
-        // STEP_SPEED_PCT. Changing speed mid-move left the level wrong by
-        // however much slower the rest of the move went.
-        if (positioner_moving()) {
-            snprintf(reply, reply_len,
-                     "Move in progress at %d%% -- set speed after it, or press s",
-                     STEP_SPEED_PCT);
-            break;
-        }
         actuator_set(actuator_direction(), cmd.value);
         if (speed_is_clamped(cmd.value)) {
             char state[CONTROLLER_REPLY_MAX];
@@ -241,50 +404,15 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
         }
         break;
 
-    case CMD_LEVEL_END:
-        if (positioner_go_end((char)cmd.value)) {
-            snprintf(reply, reply_len, "Homing to %s end (%d ms)...",
-                     cmd.value == 'h' ? "retracted" : "extended", HOME_MS);
-        } else {
-            snprintf(reply, reply_len, "Already homing to the %s end",
-                     cmd.value == 'h' ? "retracted" : "extended");
-        }
-        break;
-
-    case CMD_LEVEL_STEP: {
-        int from = 0, to = 0;
-        switch (positioner_step(cmd.value, &from, &to)) {
-        case POS_OK:
-            snprintf(reply, reply_len, "Level %d -> %d (%d ms)...", from, to, STEP_MS);
-            break;
-        case POS_UNKNOWN:
-            snprintf(reply, reply_len, "Level unknown -- press h or t first");
-            break;
-        case POS_AT_END:
-            snprintf(reply, reply_len, "Already at %s end (level %d/%d)",
-                     cmd.value > 0 ? "extended" : "retracted",
-                     positioner_level(), LEVELS);
-            break;
-        case POS_BUSY:
-            snprintf(reply, reply_len, "Move in progress -- wait for it, or press s to abort");
-            break;
-        }
-        break;
-    }
-
-    case CMD_LEVEL_SHOW:
-        describe_level(reply, reply_len);
-        break;
-
     case CMD_DECAY_TOGGLE:
         actuator_set_slow_decay(!actuator_slow_decay());
         snprintf(reply, reply_len, "Decay: %s",
-                 actuator_slow_decay() ? "slow (brake off-phase)" : "fast (coast off-phase)");
+                 actuator_slow_decay() ? "slow (inputs high off-phase)" : "fast (inputs low off-phase)");
         break;
 
     case CMD_RAW_HOLD:
-        positioner_cancel();
         actuator_hold_raw((char)cmd.value);
+        motion_started(cmd);
         snprintf(reply, reply_len, "RAW: %s held high, other low. Press s to stop.",
                  actuator_pin_name((char)cmd.value));
         break;
@@ -300,7 +428,7 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
         }
         // The interlock from the stepper's side. actuator_is_driving() rather
         // than actuator_direction(), so a diagnostic raw hold counts as busy.
-        if (actuator_is_driving() || positioner_moving()) {
+        if (actuator_is_driving()) {
             // The duties as well as the direction: after a raw hold the
             // direction reads 's' and only the duties show what is going on.
             snprintf(reply, reply_len,
@@ -311,7 +439,9 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
         }
 
         const stepper_dir_t dir = (cmd.value == 'c') ? STEPPER_CW : STEPPER_CCW;
-        switch (stepper_motor_start(dir)) {
+        const stepper_start_t started = stepper_motor_start(dir);
+        motion_started(cmd);
+        switch (started) {
         case STEPPER_STARTED:
             snprintf(reply, reply_len, "Stepper: on %s, %d rpm (%lu us/step)",
                      stepper_motor_dir_name(dir), STEPPER_RPM,
@@ -366,29 +496,31 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
 void controller_status_json(char *out, size_t out_len)
 {
     LOCK();                                 // one consistent snapshot, not a mix of two states
-    const int level = positioner_level();
-    char level_text[CONTROLLER_REPLY_MAX];
-    describe_level(level_text, sizeof(level_text));
-
     snprintf(out, out_len,
              "{\"dir\":\"%c\",\"speed\":%d,\"dutyA\":%lu,\"dutyB\":%lu,"
-             "\"level\":%d,\"levels\":%d,\"moving\":%s,\"slowDecay\":%s,"
+             "\"slowDecay\":%s,"
              "\"stepper\":%s,\"stepperDir\":\"%s\",\"stepperRpm\":%d,"
              "\"stepperSteps\":%llu,"
-             "\"limitRetract\":%s,\"limitCcw\":%s,\"limitCw\":%s,"
-             "\"levelText\":\"%s\",\"event\":\"%s\"}",
+             "\"limitActuator\":%s,\"limitCcw\":%s,\"limitCw\":%s,"
+             "\"blockedActuator\":%s,\"blockedCcw\":%s,\"blockedCw\":%s,"
+             "\"upStopInMs\":%lu,\"blockedUp\":%s,"
+             "\"currentMa\":%lu,\"isMv\":%lu,\"event\":\"%s\"}",
              actuator_direction(), actuator_speed_pct(),
              (unsigned long)actuator_duty_a(), (unsigned long)actuator_duty_b(),
-             level, LEVELS,
-             positioner_moving() ? "true" : "false",
              actuator_slow_decay() ? "true" : "false",
              stepper_motor_running() ? "true" : "false",
              stepper_motor_dir() == STEPPER_CW ? "cw" : "ccw",
              STEPPER_RPM, (unsigned long long)stepper_motor_steps(),
-             limit_switch_pressed(LIMIT_RETRACT)     ? "true" : "false",
+             limit_switch_pressed(LIMIT_ACTUATOR)    ? "true" : "false",
              limit_switch_pressed(LIMIT_STEPPER_CCW) ? "true" : "false",
              limit_switch_pressed(LIMIT_STEPPER_CW)  ? "true" : "false",
-             level_text, s_last_event);
+             limit_latch_is_tripped(&s_latch, GUARDS[LIMIT_ACTUATOR])    ? "true" : "false",
+             limit_latch_is_tripped(&s_latch, GUARDS[LIMIT_STEPPER_CCW]) ? "true" : "false",
+             limit_latch_is_tripped(&s_latch, GUARDS[LIMIT_STEPPER_CW])  ? "true" : "false",
+             (unsigned long)up_timer_remaining_ms(),
+             limit_latch_is_tripped(&s_latch, UNSWITCHED_ACTUATOR_MOTION) ? "true" : "false",
+             (unsigned long)s_motor_ma, (unsigned long)s_is_mv,
+             s_last_event);
     UNLOCK();
 }
 
@@ -407,7 +539,7 @@ void controller_reveal_key(void)
 void controller_emergency_stop(const char *why)
 {
     LOCK();
-    positioner_cancel();
+    up_timer_cancel();
     actuator_set('s', actuator_speed_pct());
     stepper_motor_stop();                   // the dead-man covers both motors
     note(why);

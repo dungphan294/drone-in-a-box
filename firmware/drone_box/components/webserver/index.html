@@ -13,9 +13,6 @@ h1{margin:0 0 .25rem;font-size:1.4rem}
 .sub{color:var(--dim);margin-bottom:1.25rem;font-size:.9rem}
 h2{font-size:.75rem;text-transform:uppercase;letter-spacing:.07em;color:var(--dim);
    margin:1.5rem 0 .5rem;font-weight:600}
-.level{font-size:2.5rem;font-weight:600;color:var(--ok);font-variant-numeric:tabular-nums;
-       text-align:center;margin:.5rem 0}
-.level.warn{color:var(--warn)}
 .row{display:flex;gap:.5rem;flex-wrap:wrap}
 button{flex:1 1 4.5rem;padding:.8rem .5rem;font-size:1rem;font-family:inherit;
        background:#1b1b1b;color:var(--fg);border:1px solid var(--line);border-radius:.5rem;
@@ -53,17 +50,7 @@ td:last-child{text-align:right;font-variant-numeric:tabular-nums;color:var(--dim
 </div>
 
 <div id="app" class="hide">
-  <div class="level warn" id="level">&mdash;</div>
-
-  <h2>Position</h2>
-  <div class="row">
-    <button class="act" onclick="send('h')">Home &darr;</button>
-    <button class="act" onclick="send('-')">&minus; Step</button>
-    <button class="act" onclick="send('+')">Step +</button>
-    <button class="act" onclick="send('t')">Top &uarr;</button>
-  </div>
-
-  <h2>Manual</h2>
+  <h2>Actuator</h2>
   <div class="row">
     <button class="act" onclick="send('r')">&darr; Retract</button>
     <button class="stop" onclick="send('s')">STOP</button>
@@ -97,6 +84,8 @@ td:last-child{text-align:right;font-variant-numeric:tabular-nums;color:var(--dim
     <tr><td>Speed</td><td id="speed">&mdash;</td></tr>
     <tr><td>Duty A / B</td><td id="duty">&mdash;</td></tr>
     <tr><td>Stepper</td><td id="stepper">&mdash;</td></tr>
+    <tr><td>Limits</td><td id="limits">&mdash;</td></tr>
+    <tr><td>Current</td><td id="current">&mdash;</td></tr>
     <tr><td>Network</td><td id="net">&mdash;</td></tr>
   </table>
 
@@ -374,12 +363,20 @@ async function scanWifi(){
 }
 
 function render(s){
-  const l=$('level');
-  if(s.moving){ l.textContent='· · ·'; l.className='level warn'; }
-  else if(s.level<0){ l.textContent='not homed'; l.className='level warn'; }
-  else { l.textContent=s.level+' / '+s.levels; l.className='level'; }
-  $('dir').textContent={e:'extending',r:'retracting',s:'stopped'}[s.dir]||s.dir;
+  $('dir').textContent=({e:'extending',r:'retracting',s:'stopped'}[s.dir]||s.dir)
+    // The roof-up end has no switch the dock can read: it stops driving by
+    // itself after a full stroke's time (spec 003). Show the countdown.
+    +(s.upStopInMs>0?' \u00b7 auto-stop in '+Math.ceil(s.upStopInMs/1000)+' s':'');
   $('speed').textContent=s.speed+'%';
+  // Pressed is what the pin reads now; blocked means the switch stopped that
+  // direction and the dock refuses it until the motor goes the other way.
+  const lim=(name,p,b)=>name+(b?' blocked':p?' pressed':' clear');
+  // Roof-up drive current from the BTS7960's R_IS (spec 004). Read it while
+  // the roof goes up and at the top to set the thresholds in board_config.h.
+  $('current').textContent=s.currentMa+' mA ('+s.isMv+' mV)';
+  $('limits').textContent=[(s.blockedUp?'up blocked':'up clear'),
+    lim('actuator',s.limitActuator,s.blockedActuator),
+    lim('ccw',s.limitCcw,s.blockedCcw),lim('cw',s.limitCw,s.blockedCw)].join(' \u00b7 ');
   $('duty').textContent=s.dutyA+' / '+s.dutyB;
   const spin=s.stepperDir==='ccw'?'\u21ba counter-clockwise':'\u21bb clockwise';
   $('stepper').textContent=s.stepper
@@ -395,7 +392,7 @@ function render(s){
   // The duties, not s.dir: a diagnostic raw hold drives a pin while the
   // direction still reads 's', which is the same reason the dock itself tests
   // actuator_is_driving(). Keep the two in step.
-  const busy = s.dutyA!==0 || s.dutyB!==0 || s.moving;
+  const busy = s.dutyA!==0 || s.dutyB!==0;
   // Only the direction it is already turning is greyed out, so the other
   // button stays live and is how you reverse it.
   $('stepCw').disabled  = busy || (s.stepper && s.stepperDir==='cw');
