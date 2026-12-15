@@ -64,6 +64,12 @@ void secrets_open_pairing(uint32_t seconds);
 void secrets_close_pairing(const char *why);
 bool secrets_pairing_open(void);
 
+// Told whenever the window opens or closes, from whichever task did it
+// (console, esp_timer, or the BLE host on a handover). BLE uses it to bond
+// only inside the window (spec 006 FR-1). One observer; NULL removes it.
+typedef void (*secrets_pairing_cb_t)(bool open);
+void secrets_on_pairing_change(secrets_pairing_cb_t cb);
+
 // Called by whichever transport handed the key over, so the window shuts
 // immediately rather than staying open for the rest of its minute.
 void secrets_note_key_handover(const char *how);

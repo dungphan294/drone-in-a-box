@@ -1,5 +1,6 @@
 #include "ble_link.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -38,8 +39,8 @@ static const ble_uuid128_t UUID_STATUS    = UUID128(0x05);
 
 // Signed write framing: 8-byte little-endian nonce, 32-byte signature, then
 // the payload. Link encryption alone is not enough -- the dock pairs "just
-// works", so any device in range can bond. Only a client that was handed the
-// device key through the pairing window can produce the signature.
+// works", so any device in range can encrypt a link. Only a client that was
+// handed the device key through the pairing window can produce the signature.
 #define BLE_WRITE_HEADER  (8 + AUTH_SIG_LEN)
 
 // What a refused signature or nonce answers (spec 005, FR-8). Not 0x05
@@ -71,6 +72,8 @@ typedef struct {
     bool     in_use;
     uint16_t conn;
     bool     notify;        // subscribed to status
+    bool     bonded;        // encrypted with a stored bond: may see status
+    int64_t  last_ok_ms;    // connect, or the last authorised write
     bool     got_key;       // made the offset-0 pairing read: may read the rest
     uint16_t snap_len;      // 0: no snapshot yet
     char     snap[CONTROLLER_STATUS_JSON_MAX];
@@ -81,6 +84,13 @@ static uint16_t    s_status_handle;
 static char        s_name[NAME_LEN + 1];
 static conn_slot_t s_slots[MAX_CONNS];
 static char        s_scratch[CONTROLLER_STATUS_JSON_MAX];   // off the host-task stack
+
+// One idle deadline per slot (spec 006 FR-4). Kept apart from the slots: a
+// callout owns a timer, and slot_take() clears its slot with memset.
+static struct ble_npl_callout s_idle[MAX_CONNS];
+static struct ble_npl_event   s_window_ev;
+
+static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
 static conn_slot_t *slot_of(uint16_t conn)
 {
@@ -97,8 +107,11 @@ static conn_slot_t *slot_take(uint16_t conn)
     for (int i = 0; i < MAX_CONNS; i++) {
         if (!s_slots[i].in_use) {
             memset(&s_slots[i], 0, sizeof(s_slots[i]));
-            s_slots[i].in_use = true;
-            s_slots[i].conn   = conn;
+            s_slots[i].in_use     = true;
+            s_slots[i].conn       = conn;
+            s_slots[i].last_ok_ms = now_ms();
+            ble_npl_callout_reset(&s_idle[i],
+                                  ble_npl_time_ms_to_ticks32(BOARD_BLE_IDLE_DROP_MS));
             return &s_slots[i];
         }
     }
@@ -127,6 +140,47 @@ static int bonds_stored(void)
     int n = 0;
     ble_store_util_count(BLE_STORE_OBJ_TYPE_OUR_SEC, &n);
     return n;
+}
+
+// Fires on the host task. Drops the link if it has gone quiet; otherwise
+// sleeps until it could next be due. Writes only move last_ok_ms, so a
+// heartbeat 2.5 times a second costs no timer call.
+static void on_idle_due(struct ble_npl_event *ev)
+{
+    const int i = (int)(intptr_t)ble_npl_event_get_arg(ev);
+    conn_slot_t *slot = &s_slots[i];
+    if (!slot->in_use) {
+        return;
+    }
+    const int64_t idle = now_ms() - slot->last_ok_ms;
+    const uint32_t idle_ms = idle > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)idle;
+    if (ble_idle_drop(idle_ms, BOARD_BLE_IDLE_DROP_MS, secrets_pairing_open())) {
+        printf("BLE:   dropping a connection -- no authorised write in %lu ms\n",
+               (unsigned long)idle_ms);
+        fflush(stdout);
+        ble_gap_terminate(slot->conn, BLE_ERR_REM_USER_CONN_TERM);
+        return;
+    }
+    const uint32_t wait = idle_ms < BOARD_BLE_IDLE_DROP_MS
+                              ? BOARD_BLE_IDLE_DROP_MS - idle_ms
+                              : BOARD_BLE_IDLE_DROP_MS;     // window open: look again later
+    ble_npl_callout_reset(&s_idle[i], ble_npl_time_ms_to_ticks32(wait));
+}
+
+// Bond only inside the pairing window (spec 006 FR-1). NimBLE reads
+// sm_bonding when a pairing request arrives, so a phone pairing with the window
+// shut gets an encrypted link and no bond. The window changes on other tasks;
+// this runs on the host task, where NimBLE reads the flag.
+static void on_window_change(struct ble_npl_event *ev)
+{
+    (void)ev;
+    ble_hs_cfg.sm_bonding = secrets_pairing_open() ? 1 : 0;
+}
+
+static void window_changed(bool open)
+{
+    (void)open;                             // read again on the host task
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_window_ev);
 }
 
 // The pairing window lives in `secrets` now: both BLE and the web UI hand the
@@ -165,7 +219,7 @@ static int on_pairing_read(uint16_t conn, struct ble_gatt_access_ctxt *ctxt)
 
 // Unwrap and verify a signed write. On success *payload/*payload_len point
 // into `buf` at the bytes that were signed.
-static int unwrap_signed(struct ble_gatt_access_ctxt *ctxt, const char *path,
+static int unwrap_signed(uint16_t conn, struct ble_gatt_access_ctxt *ctxt, const char *path,
                          uint8_t *buf, size_t buf_len,
                          const uint8_t **payload, size_t *payload_len)
 {
@@ -199,10 +253,14 @@ static int unwrap_signed(struct ble_gatt_access_ctxt *ctxt, const char *path,
 
     secrets_note_nonce(nonce);
     session_touch(LINK_BLE);                // only an authorised write counts
+    conn_slot_t *slot = slot_of(conn);
+    if (slot != NULL) {
+        slot->last_ok_ms = now_ms();        // and only it keeps the link (FR-4)
+    }
     return 0;
 }
 
-// To every connection subscribed to status, and only those.
+// To every bonded connection subscribed to status, and only those (FR-2).
 static void notify_status(void)
 {
     if (s_status_handle == 0) {
@@ -210,7 +268,7 @@ static void notify_status(void)
     }
     bool rendered = false;
     for (int i = 0; i < MAX_CONNS; i++) {
-        if (!s_slots[i].in_use || !s_slots[i].notify) {
+        if (!s_slots[i].in_use || !s_slots[i].notify || !s_slots[i].bonded) {
             continue;
         }
         if (!rendered) {
@@ -224,13 +282,13 @@ static void notify_status(void)
     }
 }
 
-static int on_command_write(struct ble_gatt_access_ctxt *ctxt)
+static int on_command_write(uint16_t conn, struct ble_gatt_access_ctxt *ctxt)
 {
     uint8_t buf[BLE_WRITE_HEADER + 8];
     const uint8_t *payload = NULL;
     size_t payload_len = 0;
 
-    const int err = unwrap_signed(ctxt, "/ble/cmd", buf, sizeof(buf),
+    const int err = unwrap_signed(conn, ctxt, "/ble/cmd", buf, sizeof(buf),
                                   &payload, &payload_len);
     if (err != 0) {
         return err;
@@ -257,6 +315,12 @@ static int on_command_write(struct ble_gatt_access_ctxt *ctxt)
 // offset-0 read renders into this connection's snapshot and the blobs serve it.
 static int on_status_read(uint16_t conn, struct ble_gatt_access_ctxt *ctxt)
 {
+    // Status is for the operator's phone, bonded through the pairing window.
+    // A link that only encrypted -- any phone, any time -- sees nothing (FR-2).
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(conn, &desc) != 0 || !desc.sec_state.bonded) {
+        return BLE_ATT_ERR_READ_NOT_PERMITTED;
+    }
     conn_slot_t *slot = slot_of(conn);
     char *json = (slot != NULL) ? slot->snap : s_scratch;
     size_t len = (slot != NULL) ? slot->snap_len : 0;
@@ -272,14 +336,14 @@ static int on_status_read(uint16_t conn, struct ble_gatt_access_ctxt *ctxt)
                ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
-static int on_provision_write(struct ble_gatt_access_ctxt *ctxt)
+static int on_provision_write(uint16_t conn, struct ble_gatt_access_ctxt *ctxt)
 {
     uint8_t raw[BLE_WRITE_HEADER + SECRETS_SSID_MAX + SECRETS_PASS_MAX];
     char buf[SECRETS_SSID_MAX + SECRETS_PASS_MAX + 1] = {0};
     const uint8_t *payload = NULL;
     size_t payload_len = 0;
 
-    const int err = unwrap_signed(ctxt, "/ble/provision", raw, sizeof(raw),
+    const int err = unwrap_signed(conn, ctxt, "/ble/provision", raw, sizeof(raw),
                                   &payload, &payload_len);
     if (err != 0) {
         return err;
@@ -317,10 +381,10 @@ static int gatt_access(uint16_t conn, uint16_t attr,
         return on_pairing_read(conn, ctxt);
     }
     if (ble_uuid_cmp(ctxt->chr->uuid, &UUID_PROVISION.u) == 0) {
-        return on_provision_write(ctxt);
+        return on_provision_write(conn, ctxt);
     }
     if (ble_uuid_cmp(ctxt->chr->uuid, &UUID_COMMAND.u) == 0) {
-        return on_command_write(ctxt);
+        return on_command_write(conn, ctxt);
     }
     if (ble_uuid_cmp(ctxt->chr->uuid, &UUID_STATUS.u) == 0) {
         return on_status_read(conn, ctxt);
@@ -388,6 +452,7 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
         conn_slot_t *slot = slot_of(event->disconnect.conn.conn_handle);
         if (slot != NULL) {
             slot->in_use = false;
+            ble_npl_callout_stop(&s_idle[slot - s_slots]);
         }
         printf("BLE:   disconnected (reason %d), %d bond(s) stored\n",
                event->disconnect.reason, bonds_stored());
@@ -410,19 +475,25 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
         if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0) {
             return BLE_GAP_REPEAT_PAIRING_IGNORE;
         }
-        // Encrypted with its bond already: iOS reacting to a refused write
-        // (ATT 0x05, every nonce probe). Replacing the bond here and failing
-        // the new pairing left the phone bonded and the dock not (spec 005 G8).
-        if (!ble_repeat_pairing_replaces_bond(desc.sec_state.encrypted)) {
+        switch (ble_repeat_pairing(desc.sec_state.encrypted, secrets_pairing_open())) {
+        case BLE_REPAIR_KEEP:
+            // Encrypted with its bond already: iOS reacting to a refused write
+            // (ATT 0x05 from older firmware). Replacing the bond here and
+            // failing the new pairing left the phone bonded and the dock not
+            // (spec 005 G8).
             say("bonded phone asked to pair again on an encrypted link -- bond kept");
             return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        case BLE_REPAIR_REFUSE:
+            // The phone forgot the dock -- or something claims its address.
+            // A new bond is made only through the window (spec 006 FR-3).
+            say("known phone is pairing again -- refused, press BOOT to let it");
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        case BLE_REPAIR_REPLACE:
+        default:
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+            say("known phone is pairing again -- old bond replaced");
+            return BLE_GAP_REPEAT_PAIRING_RETRY;
         }
-        // A phone that forgot the dock pairs again. Drop the old bond and let
-        // it: bonding only buys link encryption -- commands still need the
-        // device key's signature, which only the pairing window hands out.
-        ble_store_util_delete_peer(&desc.peer_id_addr);
-        say("known phone is pairing again -- old bond replaced");
-        return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
     case BLE_GAP_EVENT_ENC_CHANGE: {
         // Status and address types say why a bonded phone failed to
@@ -430,6 +501,10 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
         // resolve to the identity the key is stored under.
         struct ble_gap_conn_desc d;
         const int found = ble_gap_conn_find(event->enc_change.conn_handle, &d);
+        conn_slot_t *slot = slot_of(event->enc_change.conn_handle);
+        if (slot != NULL) {
+            slot->bonded = found == 0 && event->enc_change.status == 0 && d.sec_state.bonded;
+        }
         printf("BLE:   %s (status %d), peer ota type %d id type %d, bonded %d, %d bond(s) stored\n",
                event->enc_change.status == 0 ? "link encrypted" : "encryption failed",
                event->enc_change.status,
@@ -535,15 +610,23 @@ void ble_link_start(void)
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
 
     // Just-works pairing: the dock has no display or keypad, so there is no
-    // way to confirm a passkey. The link is encrypted and bonded, but not
-    // authenticated -- a determined attacker in range during the window could
+    // way to confirm a passkey. The link is encrypted, but not authenticated
+    // -- a determined attacker in range during the window could
     // man-in-the-middle it. That is why the window is short, operator-opened
-    // and one-shot. Noted in the spec's non-goals.
+    // and one-shot. Noted in the spec's non-goals. Bonding follows the window
+    // (on_window_change): shut at boot, so no bond is made until BOOT or 'P'.
     ble_hs_cfg.sm_io_cap     = BLE_HS_IO_NO_INPUT_OUTPUT;
-    ble_hs_cfg.sm_bonding    = 1;
+    ble_hs_cfg.sm_bonding    = secrets_pairing_open() ? 1 : 0;
     ble_hs_cfg.sm_sc         = 1;           // LE Secure Connections
     ble_hs_cfg.sm_our_key_dist  = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+
+    ble_npl_event_init(&s_window_ev, on_window_change, NULL);
+    for (int i = 0; i < MAX_CONNS; i++) {
+        ble_npl_callout_init(&s_idle[i], nimble_port_get_dflt_eventq(),
+                             on_idle_due, (void *)(intptr_t)i);
+    }
+    secrets_on_pairing_change(window_changed);
 
     ble_svc_gap_init();
     ble_svc_gatt_init();

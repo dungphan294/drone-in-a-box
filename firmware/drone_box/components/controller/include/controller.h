@@ -28,6 +28,11 @@
 
 void controller_init(void);
 
+// After NVS is up (secrets_init): restore the roof-up latch saved before a
+// reboot, unless the down switch is pressed, and start saving its changes
+// (spec 007).
+void controller_restore(void);
+
 // Apply one command byte. Writes a human-readable reply into `reply`, which
 // is always NUL-terminated. Returns false for bytes that mean nothing (CR, LF,
 // unrecognised), in which case `reply` is empty.

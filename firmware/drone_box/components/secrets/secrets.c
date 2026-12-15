@@ -16,6 +16,10 @@ static const char *TAG = "secrets";
 #define KEY_NONCE      "nonce"
 #define KEY_SSID       "sta_ssid"
 #define KEY_PASS       "sta_pass"
+// Written by the earlier Arduino sketch (firmware/dock-ble), never read by
+// this firmware. Removed at boot so a key nobody uses is not left in flash
+// (spec 006 FR-6).
+#define KEY_STALE      "key"
 
 static uint8_t  s_key[AUTH_KEY_LEN];
 
@@ -29,6 +33,7 @@ static uint64_t s_high_water;
 static bool     s_pairing_open;
 static esp_timer_handle_t s_pairing_timer;
 static uint64_t s_persisted;
+static secrets_pairing_cb_t s_pairing_cb;
 
 static esp_err_t open_nvs(nvs_open_mode_t mode, nvs_handle_t *out)
 {
@@ -56,16 +61,23 @@ static void import_psa_key(void)
     }
 }
 
+// The new key replaces s_key only once it is in flash: a failed write leaves
+// the dock on the old key in RAM and in NVS alike, never one of each.
 static esp_err_t generate_key(nvs_handle_t h)
 {
-    esp_fill_random(s_key, sizeof(s_key));  // hardware RNG, not rand()
-    s_key_is_new = true;
+    uint8_t fresh[AUTH_KEY_LEN];
+    esp_fill_random(fresh, sizeof(fresh));  // hardware RNG, not rand()
 
-    const esp_err_t err = nvs_set_blob(h, KEY_DEVKEY, s_key, sizeof(s_key));
-    if (err != ESP_OK) {
-        return err;
+    esp_err_t err = nvs_set_blob(h, KEY_DEVKEY, fresh, sizeof(fresh));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
     }
-    return nvs_commit(h);
+    if (err == ESP_OK) {
+        memcpy(s_key, fresh, sizeof(s_key));
+        s_key_is_new = true;
+    }
+    memset(fresh, 0, sizeof(fresh));
+    return err;
 }
 
 esp_err_t secrets_init(void)
@@ -102,6 +114,10 @@ esp_err_t secrets_init(void)
         return err;
     }
 
+    if (nvs_erase_key(h, KEY_STALE) == ESP_OK && nvs_commit(h) == ESP_OK) {
+        ESP_LOGW(TAG, "removed a stale key left by an earlier firmware");
+    }
+
     if (nvs_get_u64(h, KEY_NONCE, &s_persisted) != ESP_OK) {
         s_persisted = 0;
     }
@@ -129,9 +145,12 @@ esp_err_t secrets_rotate_key(void)
     }
     err = generate_key(h);
     nvs_close(h);
+    if (err != ESP_OK) {
+        return err;
+    }
     import_psa_key();
     ESP_LOGW(TAG, "device key rotated -- every paired app must pair again");
-    return err;
+    return ESP_OK;
 }
 
 // --- pairing window ---------------------------------------------------------
@@ -153,6 +172,10 @@ void secrets_open_pairing(uint32_t seconds)
     esp_timer_stop(s_pairing_timer);
     esp_timer_start_once(s_pairing_timer, (uint64_t)seconds * 1000000ULL);
 
+    if (s_pairing_cb != NULL) {
+        s_pairing_cb(true);
+    }
+
     printf("\n*** PAIRING OPEN for %lu s ***\n", (unsigned long)seconds);
     printf("A device can take the key now. It closes on first handover.\n\n");
     fflush(stdout);
@@ -167,11 +190,16 @@ void secrets_close_pairing(const char *why)
     if (s_pairing_timer) {
         esp_timer_stop(s_pairing_timer);
     }
+    if (s_pairing_cb != NULL) {
+        s_pairing_cb(false);
+    }
     printf("PAIR:  closed (%s)\n", why);
     fflush(stdout);
 }
 
 bool secrets_pairing_open(void) { return s_pairing_open; }
+
+void secrets_on_pairing_change(secrets_pairing_cb_t cb) { s_pairing_cb = cb; }
 
 void secrets_note_key_handover(const char *how)
 {

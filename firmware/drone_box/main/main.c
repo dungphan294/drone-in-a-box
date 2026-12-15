@@ -42,6 +42,8 @@
 
 #include <stdio.h>
 
+#include "esp_timer.h"
+
 #include "esp_err.h"
 
 #include "auth.h"
@@ -60,6 +62,8 @@
 // Serial-only: reads an SSID and password and rejoins without a reboot.
 // Implements task T11; BLE provisioning (T15) replaces it as the user-facing
 // path, but this stays for service.
+#define KEY_ROTATE_CONFIRM_MS  5000
+
 static void provision_wifi(void)
 {
     char ssid[SECRETS_SSID_MAX], pass[SECRETS_PASS_MAX];
@@ -110,7 +114,8 @@ static void banner(void)
            (unsigned long)actuator_pwm_freq(), serial_io_transport_name());
     printf("Web:   join \"%s\" then open http://192.168.4.1/\n", WIFI_AP_SSID);
     printf("Net:   W = set wifi, X = forget wifi, K = reveal device key\n");
-    printf("Pair:  P = open the BLE pairing window for %d s\n", BLE_PAIRING_WINDOW_S);
+    printf("Pair:  P = open the BLE pairing window for %d s, N N = new device key\n",
+           BLE_PAIRING_WINDOW_S);
     printf("Auth:  API requires X-Dock-Nonce + X-Dock-Sig%s\n",
            secrets_key_is_new() ? " -- NEW KEY, dock has never been paired" : "");
     fflush(stdout);
@@ -124,6 +129,7 @@ void app_main(void)
     // HTTP gate and the pairing flow are both meaningless without it.
     ESP_ERROR_CHECK(secrets_init());
     auth_init(secrets_hmac_sha256);
+    controller_restore();                   // roof-up from before a reboot (spec 007)
 
     session_init();                         // dead-man, armed by any remote link
     serial_io_init();
@@ -133,6 +139,7 @@ void app_main(void)
     pair_button_start();                    // BOOT button opens the pairing window
     banner();
 
+    int64_t rotate_armed_ms = -1;           // first 'N' of a key rotation
     for (;;) {
         uint8_t c;
         char reply[CONTROLLER_REPLY_MAX];
@@ -152,6 +159,27 @@ void app_main(void)
         if (cmd.kind == CMD_PAIR) {
             ble_link_open_pairing(BLE_PAIRING_WINDOW_S);
             continue;
+        }
+        // Key rotation locks every paired app out, so it takes 'N' twice
+        // within KEY_ROTATE_CONFIRM_MS; any other byte disarms it (spec 006).
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        if (cmd.kind == CMD_ROTATE_KEY) {
+            if (key_rotation_confirmed(now_ms, rotate_armed_ms, KEY_ROTATE_CONFIRM_MS)) {
+                rotate_armed_ms = -1;
+                const esp_err_t err = secrets_rotate_key();
+                printf(err == ESP_OK
+                       ? "new device key -- every app must pair again (BOOT, then Pair)\n"
+                       : "key rotation FAILED -- the old key is still in use\n");
+            } else {
+                rotate_armed_ms = now_ms;
+                printf("press N again within %d s to replace the device key\n",
+                       KEY_ROTATE_CONFIRM_MS / 1000);
+            }
+            fflush(stdout);
+            continue;
+        }
+        if (cmd.kind != CMD_IGNORE) {
+            rotate_armed_ms = -1;
         }
         if (cmd.kind == CMD_FORGET_WIFI) {
             secrets_clear_wifi();

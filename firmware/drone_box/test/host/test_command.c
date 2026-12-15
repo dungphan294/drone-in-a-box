@@ -471,13 +471,89 @@ static void test_status_long_read_serves_one_snapshot(void)
     TEST_ASSERT_EQUAL_INT(CMD_IGNORE, command_parse(0x00).kind);
 }
 
-// U37 (spec 005, G8): a refused write makes iOS ask to pair again on a link
-// already encrypted with its bond. Keep the bond; replace it only when the
-// phone comes back unencrypted, having forgotten the dock.
+// U37 (spec 005 G8, spec 006 FR-3): a phone asking to pair again on a link
+// already encrypted with its bond keeps the bond, window or not. One that
+// forgot the dock gets a new bond only through the pairing window.
 static void test_repeat_pairing_keeps_a_bond_in_use(void)
 {
-    TEST_ASSERT_FALSE(ble_repeat_pairing_replaces_bond(true));
-    TEST_ASSERT_TRUE(ble_repeat_pairing_replaces_bond(false));
+    TEST_ASSERT_EQUAL_INT(BLE_REPAIR_KEEP,    ble_repeat_pairing(true, false));
+    TEST_ASSERT_EQUAL_INT(BLE_REPAIR_KEEP,    ble_repeat_pairing(true, true));
+    TEST_ASSERT_EQUAL_INT(BLE_REPAIR_REFUSE,  ble_repeat_pairing(false, false));
+    TEST_ASSERT_EQUAL_INT(BLE_REPAIR_REPLACE, ble_repeat_pairing(false, true));
+}
+
+// U38 (spec 006 FR-4): an idle link is dropped at the limit, never while the
+// pairing window is open.
+static void test_idle_link_is_dropped_outside_the_window(void)
+{
+    TEST_ASSERT_FALSE(ble_idle_drop(9999, 10000, false));
+    TEST_ASSERT_TRUE(ble_idle_drop(10000, 10000, false));
+    TEST_ASSERT_TRUE(ble_idle_drop(60000, 10000, false));
+    TEST_ASSERT_FALSE(ble_idle_drop(60000, 10000, true));
+}
+
+// U39 (spec 006 FR-5): key rotation needs a second 'N' inside the window.
+static void test_key_rotation_needs_a_second_press_in_time(void)
+{
+    TEST_ASSERT_FALSE(key_rotation_confirmed(1000, -1, 5000));    // first press
+    TEST_ASSERT_TRUE(key_rotation_confirmed(3000, 1000, 5000));
+    TEST_ASSERT_TRUE(key_rotation_confirmed(6000, 1000, 5000));   // at the edge
+    TEST_ASSERT_FALSE(key_rotation_confirmed(6001, 1000, 5000));  // too late
+    TEST_ASSERT_EQUAL_INT(CMD_ROTATE_KEY, command_parse('N').kind);
+    TEST_ASSERT_EQUAL_INT(CMD_IGNORE, command_parse('n').kind);   // case matters
+}
+
+// U40 (spec 007 FR-1..FR-3): the stepper only with the roof up; closing only
+// with the stepper parked. Every motion against every combination.
+static void test_open_close_interlock(void)
+{
+    const motion_t closing = MOTION_ACTUATOR_B;     // the GPIO9-guarded drive today
+    const motion_t opening = MOTION_ACTUATOR_A;
+    for (int up = 0; up <= 1; up++) {
+        for (int parked = 0; parked <= 1; parked++) {
+            // Opening, stop, speed and 'f' are never held back.
+            TEST_ASSERT_EQUAL_INT(INTERLOCK_ALLOW, open_close_interlock(opening, closing, up, parked));
+            TEST_ASSERT_EQUAL_INT(INTERLOCK_ALLOW, open_close_interlock(MOTION_NONE, closing, up, parked));
+            // The stepper: by the roof alone, either direction, parked or not.
+            const interlock_t turn = up ? INTERLOCK_ALLOW : INTERLOCK_ROOF_NOT_UP;
+            TEST_ASSERT_EQUAL_INT(turn, open_close_interlock(MOTION_STEPPER_CW, closing, up, parked));
+            TEST_ASSERT_EQUAL_INT(turn, open_close_interlock(MOTION_STEPPER_CCW, closing, up, parked));
+            // Closing: by the park switch alone, wherever the roof is.
+            const interlock_t close = parked ? INTERLOCK_ALLOW : INTERLOCK_STEPPER_NOT_PARKED;
+            TEST_ASSERT_EQUAL_INT(close, open_close_interlock(closing, closing, up, parked));
+        }
+    }
+    // The rule follows the closing motion, not a key: swap the actuator pins
+    // and 'e' becomes the closing drive.
+    TEST_ASSERT_EQUAL_INT(INTERLOCK_STEPPER_NOT_PARKED,
+                          open_close_interlock(MOTION_ACTUATOR_A, MOTION_ACTUATOR_A, true, false));
+    TEST_ASSERT_EQUAL_INT(INTERLOCK_ALLOW,
+                          open_close_interlock(MOTION_ACTUATOR_B, MOTION_ACTUATOR_A, true, false));
+    // Raw 'B' is the same motion as 'r', so it is held back the same way.
+    TEST_ASSERT_EQUAL_INT(command_motion(command_parse('r')), command_motion(command_parse('B')));
+}
+
+// U41 (spec 007 FR-6): roof-up comes back after a reboot, unless the roof is
+// plainly at the bottom.
+static void test_roof_up_is_restored_unless_the_roof_is_down(void)
+{
+    TEST_ASSERT_TRUE(roof_up_restore(true, false));
+    TEST_ASSERT_FALSE(roof_up_restore(true, true));     // stale: GPIO9 pressed
+    TEST_ASSERT_FALSE(roof_up_restore(false, false));
+    TEST_ASSERT_FALSE(roof_up_restore(false, true));
+}
+
+// U42: a switch edge counts only if the switch then stays pressed. Bench
+// 2026-12-15: `w` stopped at once, GPIO10 untouched, the pin released after.
+static void test_a_switch_edge_counts_only_if_it_stays_pressed(void)
+{
+    const bool spike[]   = {true, false, false, false, false};
+    const bool late[]    = {true, true, true, true, false};
+    const bool pressed[] = {true, true, true, true, true};
+    TEST_ASSERT_FALSE(limit_press_confirmed(spike, 5));
+    TEST_ASSERT_FALSE(limit_press_confirmed(late, 5));
+    TEST_ASSERT_TRUE(limit_press_confirmed(pressed, 5));
+    TEST_ASSERT_FALSE(limit_press_confirmed(pressed, 0));
 }
 
 int main(void)
@@ -525,6 +601,11 @@ int main(void)
     RUN_TEST(test_pairing_key_read_survives_a_read_blob);
     RUN_TEST(test_status_long_read_serves_one_snapshot);
     RUN_TEST(test_repeat_pairing_keeps_a_bond_in_use);
+    RUN_TEST(test_idle_link_is_dropped_outside_the_window);
+    RUN_TEST(test_key_rotation_needs_a_second_press_in_time);
+    RUN_TEST(test_open_close_interlock);
+    RUN_TEST(test_roof_up_is_restored_unless_the_roof_is_down);
+    RUN_TEST(test_a_switch_edge_counts_only_if_it_stays_pressed);
 
     return UNITY_END();
 }
