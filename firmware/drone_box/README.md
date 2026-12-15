@@ -255,6 +255,35 @@ browser tab closed mid-cycle leaves whichever motor is turning unwatched, so
 `session/`'s tick watches the stepper too and `controller_emergency_stop()`
 stops both. `/api/scan` likewise refuses while *either* motor runs.
 
+### Open and close (spec 007)
+
+On top of "one at a time", two rules keep the stepper and the roof out of each
+other's way ([spec](../../specs/007-open-close-interlock/spec.md); the state
+diagram is in the app's `specs/004-open-close-interlock`):
+
+| Rule | Refused | Reply |
+| --- | --- | --- |
+| The stepper turns only with the roof at the top | `c`, `w` while the roof-up latch is clear | `Blocked: roof not up -- extend until current sensing sees the top` |
+| The roof closes only with the stepper parked (GPIO10, its CCW end, pressed) | `r`, raw `B` | `Blocked: stepper not parked -- turn CCW (w) until the GPIO10 switch stops it` |
+
+"At the top" is the roof-up latch that current sensing sets (spec 004). The
+up-timer stop does not set it, so after a timer stop the stepper stays refused:
+retract a little and extend again. `s`, `f`, `e`, speed and decay are never
+refused by these rules. The decision is `open_close_interlock()` in `command`
+(U40).
+
+**The latch survives a reboot.** It is saved in NVS (`controller:roof_up`)
+whenever it changes -- once per open, once per close, from a task of its own
+so no motor path waits for flash -- and restored at boot unless GPIO9, the down
+switch, is pressed (U41). Without that, a reboot with the roof up and the
+stepper out would lock the box: no stepper without the roof up, no closing
+without the stepper parked, and Extend at the top draws no current for
+current sensing to see.
+
+> GPIO10 is normally closed: a cut wire reads "pressed", which stops a CCW turn
+> (safe) but also allows closing with the stepper anywhere. Check that wire on
+> the bench (S25).
+
 ## Limit switches
 
 The switches behave as in
@@ -390,6 +419,7 @@ Provision from the serial console:
 | `X` | Forget it and go back to AP only |
 | `K` | Print the device key, for the bench client |
 | `P` | Open the BLE pairing window for 60 s |
+| `N` | Replace the device key — press twice within 5 s. Every app must pair again (BOOT, then Pair); bonds, Wi-Fi and the nonce are kept. Serial only |
 
 Credentials live in NVS and survive power cycles. A failed join retries with
 backoff from 1 s up to 30 s and never gives up, so a hotspot switched on later
@@ -486,24 +516,47 @@ means writing a client, not reinterpreting what `e` means.
 
 ## BLE pairing and provisioning
 
-The dock advertises as **`dock-xxxx`** (last two bytes of its BLE address) with
-one custom GATT service:
+The dock advertises the service UUID `…5e01` in its advert and its name,
+**`dock-xxxx`** (last two bytes of its BLE address), in the scan response:
+both together are 32 bytes, one more than an advert holds, and putting them in
+one packet left the dock advertising with neither (spec 005). It keeps
+advertising while a second connection is free, and keeps bonds in NVS, so a
+paired phone reconnects after a reboot with no prompt. It has one custom GATT
+service.
+
+**Who gets what** (spec 006):
+
+- **Bonds are made only while the pairing window is open** (BOOT or `P`). A
+  phone that pairs with the window shut gets an encrypted link and no bond: it
+  cannot read status, gets no notifications, and cannot push a bond out of the
+  store (three at most).
+- **Status goes only to bonded links.** Anything else is refused with `0x02`.
+- **A phone that forgot the dock** pairs again only with the window open; then
+  its old bond is replaced. With the window shut it is refused and the bond kept.
+- **A link that makes no authorised write for 10 s is dropped**
+  (`BOARD_BLE_IDLE_DROP_MS`), except while the window is open. The app writes a
+  signed heartbeat every 400 ms while open, so only an idle phone is dropped and
+  the two connection slots stay free for the operator.
 
 | Characteristic | Access | Payload |
 | --- | --- | --- |
 | Pairing `…5e02` | read, encrypted | the 32-byte device key — only while the window is open |
 | Provision `…5e03` | write, encrypted + **signed** | `ssid\0password` |
 | Command `…5e04` | write, encrypted + **signed** | one command byte |
-| Status `…5e05` | read + notify, encrypted | the same JSON as `/api/status` |
+| Status `…5e05` | read + notify, encrypted + **bonded** | the same JSON as `/api/status` |
 
 ### Signed BLE writes
 
 Writes are framed **`nonce (8 bytes, little-endian) ‖ signature (32) ‖ payload`**,
-signed exactly like an HTTP request but over the raw payload bytes.
+signed exactly like an HTTP request but over the raw payload bytes. A write that fails
+the signature or the nonce window is refused with ATT **`0x80`**, an
+application error. It used to be `0x05` "insufficient authentication", which
+iOS answers by starting a pairing: on every refusal, so after every dock reboot
+(spec 005, G9). The console line gives the nonce, the mark and which check failed.
 
 **Link encryption is not enough on its own.** The dock pairs "just works", so
-any device in range can bond and obtain an encrypted link — `WRITE_ENC` means
-"any bonded device", not "my app". Only a client that received the device key
+any device in range can obtain an encrypted link — `WRITE_ENC` means "any
+encrypted link", not "my app". Only a client that received the device key
 through the pairing window can sign, so the signature is what actually enforces
 "only my app", on BLE exactly as on Wi-Fi.
 
@@ -512,15 +565,20 @@ The payload is signed as **bytes, not as a C string**: Wi-Fi credentials are
 leave the password unprotected — an attacker could swap it for a network they
 control. Covered by host tests A13–A15.
 
-A command write is answered by a **notify on the status characteristic**, so the
-app sees the result immediately rather than polling. An authorised write also
+A command write is answered by a **notify on the status characteristic** to
+every subscribed connection. The notify is cut to MTU − 3 bytes, so the app
+reads status instead. A status read longer than one packet is served from one
+snapshot taken at offset 0, so its packets never mix two moments. The app's
+heartbeat, a signed `0x00`, is accepted and printed nowhere. An authorised write also
 pets the dead-man, so `session/` covers BLE identically to Wi-Fi: lose the
 link mid-move and the actuator stops.
 
 **Pairing is opened from the serial console with `P`, never remotely.** Opening
 it over the network would let an attacker create their own way in. The window
 is 60 s and **closes on the first successful read** — the app needs the key once,
-and leaving it open afterwards widens the hole for nothing.
+and leaving it open afterwards widens the hole for nothing. "One read" is one
+long read: at the default MTU the 32 bytes take a Read and a Read Blob, and the
+blob is served to the same connection only.
 
 Provisioning over BLE solves a chicken-and-egg problem: handing over
 credentials for a network the dock has not joined yet. BLE needs no network,
@@ -648,7 +706,7 @@ property that makes them testable.
 | `session` | `session_init()`, `session_touch()`, `session_any_live()` | `controller`, `actuator`, `stepper_motor`, `board_config`, `esp_timer` |
 | `serial_io` | `serial_io_init/read_byte/read_line/transport_name` | UART, USB-Serial-JTAG |
 | `wifi_link` | `wifi_link_start/reprovision/station_joined/station_ip/scan/auth_name` | `secrets`, `board_config`, `esp_wifi`, `esp_netif` |
-| `ble_link` | `ble_link_start/open_pairing/close_pairing/pairing_open` | `auth`, `controller`, `secrets`, `session`, `wifi_link`, `board_config`, NimBLE (`bt`) |
+| `ble_link` | `ble_link_start/open_pairing/close_pairing/pairing_open` | `auth`, `command`, `controller`, `secrets`, `session`, `wifi_link`, `board_config`, NimBLE (`bt`) |
 | `pair_button` | `pair_button_start()` | `secrets`, `board_config`, GPIO, `esp_timer` |
 | `webserver` | `webserver_start()` | `auth`, `command`, `controller`, `actuator`, `stepper_motor`, `secrets`, `session`, `wifi_link`, `esp_http_server`, mbedTLS |
 | `main` | `app_main()` | all of them |
@@ -818,6 +876,14 @@ the CMake file fails with a clear message if it is not.
 | U32 | `test_blanking_ignores_low_start` | Low current inside the blanking time does not count |
 | U33 | `test_short_dip_or_mid_current_is_not_roof_up` | A dip shorter than the settle time, or current between the thresholds, is not roof up |
 | U34 | `test_fault_level_is_a_fault_at_any_time` | IS at the fault level is a fault, even during blanking |
+| U35 | `test_pairing_key_read_survives_a_read_blob` | **The key's Read Blob at MTU 23 is served to the connection that opened the read**, and to nobody else |
+| U36 | `test_status_long_read_serves_one_snapshot` | A status read renders at offset 0; its blobs serve that snapshot. `0x00` (the heartbeat) is ignored |
+| U37 | `test_repeat_pairing_keeps_a_bond_in_use` | **A repeat pairing on an encrypted link keeps the bond**; an unencrypted one is refused with the window shut and replaces the bond with it open |
+| U38 | `test_idle_link_is_dropped_outside_the_window` | A link with no authorised write is dropped at 10 s, never while the pairing window is open |
+| U39 | `test_key_rotation_needs_a_second_press_in_time` | `N` rotates the key only when pressed again within 5 s; `N` parses, `n` does not |
+| U40 | `test_open_close_interlock` | **The stepper only with the roof up; closing only with GPIO10 pressed**, for every motion; opening, stop and `f` never refused; follows the closing motion, not a key; raw `B` = `r` |
+| U41 | `test_roof_up_is_restored_unless_the_roof_is_down` | A saved roof-up comes back after a reboot, unless GPIO9 reads pressed |
+| U42 | `test_a_switch_edge_counts_only_if_it_stays_pressed` | **A switch edge stops a motor only if every read after it says pressed**; a spike (one high read, then low) or no reads is ignored. Bench 2026-12-15: `w` stopped at once with GPIO10 untouched |
 | U19 | `test_the_two_sides_never_overlap` | `c` and `w` are the stepper's energising commands, `f` is not, and over all 256 bytes no command is on both sides |
 
 ### `auth` suite — request authorisation (spec FR1, FR2)
@@ -923,6 +989,7 @@ reads high; an unplugged NC wire reads the same.
 | L13 | GPIO5 end has no switch | `e` to the end, `c` before the auto-stop | `Actuator is energised ... -- press s first` | Built-in switch ends travel; see R01 for the auto-stop |
 | L14 | Web shows it | after L01, look at **Limits** | `up clear · actuator blocked · ccw clear · cw clear` | Matches the console |
 | L15 | Direction mapping | `w`, press GPIO10 | Stepper stops | If GPIO11 stops it instead, swap the two stepper switch pins in `board_config.h` |
+| L16 | **No false stop** | from the CW end (GPIO11), `w`; repeat 10 times | The stepper travels to GPIO10 every time. Any `Limit: stepper-ccw edge ignored -- …` line is noise the dock filtered out | Before U42 it sometimes stopped at once with `stepper-ccw switch pressed`. Many ignored-edge lines: shield or reroute the switch wires, or add an RC filter (e.g. 1 kΩ series, 100 nF to GND) |
 
 ### Roof-up auto-stop
 
@@ -950,6 +1017,9 @@ reads high; an unplugged NC wire reads the same.
 
 ### Stepper and the interlock
 
+Since spec 007 the stepper runs only with the roof up: for S02–S21, first `e`
+and wait for `Limit: roof up (current dropped)`. S22–S27 cover spec 007.
+
 | ID | Purpose | Input | Expected output | Expected behaviour |
 | --- | --- | --- | --- | --- |
 | S01 | Stepper off at boot | reset | — | All four pins low; shaft turns freely by hand |
@@ -973,6 +1043,12 @@ reads high; an unplugged NC wire reads the same.
 | S19 | Handover works | `c` `f` `e` `s` `w` | Each accepted in turn | Alternating control, no reset needed |
 | S20 | Restart resets the step count | `c` `f` `c` `c` | Second `c c` reports a small N | Count is per run, reset by a start from idle, not by a reversal |
 | S21 | A revolution is 200 steps | `c`, mark the shaft, watch N | One turn per 200 steps | Confirms `BOARD_STEPPER_STEPS_PER_REV` against your motor |
+| S22 | **Stepper refused before the top** | roof down (or stopped half way), `c`, then `w` | `Blocked: roof not up -- …`; for `w` with the stepper parked, `Blocked: stepper-ccw limit reached …` (the limit check runs first) | Stepper does not move (spec 007 FR-1) |
+| S23 | **Closing refused with the stepper out** | roof up, `c`, `f`, then `r` (and `B`) | `Blocked: stepper not parked -- …` | Roof does not move (FR-2) |
+| S24 | The full cycle | roof down, stepper parked: `e` … roof up, `c`, `f`, `w` until `Limit: stepper-ccw`, `r` | Each accepted | Roof closes to GPIO9 |
+| S25 | GPIO10 wire | roof up, stepper out, unplug GPIO10, `r` | Accepted (reads pressed) | **Known risk**: the cut wire allows closing. Re-plug |
+| S26 | **Reboot with the stepper out** | roof up, `c`, `f`, reset | `Roof:  up, remembered from before the reboot`; `w` accepted; `r` once GPIO10 stops it | FR-6 |
+| S27 | Stale roof-up | roof up, reset while holding GPIO9 pressed | `Roof:  saved roof-up ignored -- …`; `c` refused | FR-6 |
 
 ### Web UI
 
@@ -1027,7 +1103,7 @@ reads high; an unplugged NC wire reads the same.
 
 | ID | Purpose | Input | Expected output | Expected behaviour |
 | --- | --- | --- | --- | --- |
-| B01 | Advertising | boot, scan with a BLE app | `dock-xxxx` visible | Service UUID `…5e01` present |
+| B01 | Advertising | boot, scan with a BLE app | `dock-xxxx` visible, no `advertising failed` in the log | Service UUID `…5e01` in the advert, name in the scan response; a scan filtered by the service finds it |
 | B02 | Key read refused when closed | read pairing characteristic without `P` | `key read refused -- pairing window is closed` | Read denied |
 | B03 | Pairing window opens | press `P` | `*** BLE PAIRING OPEN for 60 s ***` | Window announced loudly |
 | B04 | Key handover | bond, then read the pairing characteristic | 32 bytes returned, `pairing closed (key handed over)` | Matches what `K` prints |
@@ -1040,10 +1116,21 @@ reads high; an unplugged NC wire reads the same.
 | B11 | Pairing cannot be opened remotely | authorised `P` over HTTP | `pairing is opened from the serial console only` | Window stays shut |
 | B12 | BLE and Wi-Fi coexist | provision over BLE while an app polls over Wi-Fi | Both work | One 2.4 GHz radio shared |
 | B13 | Signed command over BLE | `dock_cli.py blesign cmd e`, write the hex to `…5e04` | `BLE: e -> Direction: e…` | Actuator extends |
-| B14 | **Bonded but unsigned is refused** | write a raw `e` byte to `…5e04` | `refused /ble/cmd -- bad signature` | Proves encryption alone is not authorisation |
+| B14 | **Bonded but unsigned is refused** | write a raw `e` byte to `…5e04` | `refused /ble/cmd -- bad signature`, ATT error `0x80` | Proves encryption alone is not authorisation |
 | B15 | BLE replay refused | write the same signed frame twice | Second refused | Shared nonce window with HTTP |
 | B16 | Status notifies on command | subscribe to `…5e05`, send B13 | Notification with fresh JSON | No polling needed |
 | B17 | **Dead-man covers BLE** | signed extend, then disconnect | Stops ~1.5 s later | `session/` is transport-agnostic |
+| B19 | **Bond survives a reboot** | bond and read status; power-cycle the dock; reconnect | Status read, no pairing prompt | Bonds in NVS (spec 005) |
+| B20 | **Forgotten phone pairs again** | forget the dock on the phone, `P`, pair again | `known phone is pairing again -- old bond replaced` | No erase needed; without `P`: `refused, press BOOT to let it` (spec 006) |
+| B21 | Key read at MTU 23 | `P`, read the key before any MTU exchange | All 32 bytes | The Read Blob is served to the same connection |
+| B22 | Second connection | connect one central, scan with another | Dock still listed; `connected (2 of 2)` | Advertising restarts after a connect |
+| B24 | **Refused write keeps the bond** | reboot the dock, reconnect the app (its first write is refused), reboot again, reconnect | `bond kept`, then `1 bond(s) loaded`, no pop-up | iOS re-pairs on ATT 0x05; the dock ignores that on an encrypted link (spec 005 G8) |
+| B25 | **Dock reboot with the app open** | app Live over BLE, reboot the dock | One `refused … nonce outside the window`, no `asked to pair again`, the app back to Live | Refusals are ATT 0x80, not 0x05 (spec 005 FR-8) |
+| B23 | Quiet heartbeat | the app connected, idle | No `ignored byte 0x00` lines | Dead-man still petted (B17 still passes) |
+| B26 | **No bond outside the window** | window shut; pair a phone that never paired (nRF Connect) and read status | `pairing complete`, bonds stored unchanged; status read refused (`0x02`) | Spec 006 FR-1, FR-2 |
+| B27 | **Idle link dropped** | the B26 connection, or the app sent to the background | `dropping a connection -- no authorised write in 10… ms` ~10 s later | Spec 006 FR-4; never while the window is open |
+| B28 | **New device key** | `N`, then `N` within 5 s | `new device key -- every app must pair again`; the app's writes refused until BOOT + Pair | Bonds, Wi-Fi and nonce kept (spec 006 FR-5) |
+| B29 | Rotation needs the second press | `N`, wait 6 s, `N` | Two `press N again…` lines, no new key | Spec 006 FR-5 |
 | B18 | Control with Wi-Fi off | forget network, power the AP down in menuconfig or move out of range | BLE control still works | Phase 4 goal |
 
 ### Pairing and setup UI

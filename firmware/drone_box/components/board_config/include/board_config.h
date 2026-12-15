@@ -115,6 +115,15 @@
 
 // Switches are caught by a rising-edge interrupt (released -> pressed), like
 // the sketch's attachInterrupt(..., RISING), so there is no poll interval.
+//
+// An edge is then confirmed: the pin is read BOARD_LIMIT_CONFIRM_READS times,
+// BOARD_LIMIT_CONFIRM_GAP_US apart, and the motor stops only if every read
+// says pressed. A spike on a switch wire (bench 2026-12-15: the stepper
+// starting up "pressed" GPIO10 with the switch untouched) is ignored and
+// reported. About 1 ms: under one step at 200 rpm. A bouncing real press
+// ends in another rising edge, which is confirmed in turn.
+#define BOARD_LIMIT_CONFIRM_READS   5
+#define BOARD_LIMIT_CONFIRM_GAP_US  200
 
 // ===========================================================================
 // Pairing button
@@ -183,6 +192,13 @@
 // `secrets` will not hand the key out past it. They must agree, or the window
 // either shuts early or stays open with nothing listening.
 #define BOARD_BLE_PAIRING_WINDOW_S  60
+
+// A BLE connection that makes no authorised (signed) write for this long is
+// dropped, so an idle phone cannot hold one of the dock's two connection slots
+// (spec 006 FR-4). The app writes a signed heartbeat every 400 ms while open;
+// this also covers connect, service discovery and a nonce probe. Never applied
+// while the pairing window is open.
+#define BOARD_BLE_IDLE_DROP_MS  10000
 
 // Base of the five custom 128-bit UUIDs (service, pairing, provision,
 // command, status), which differ only in their first byte. Change this and

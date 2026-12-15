@@ -39,6 +39,7 @@ typedef enum {
     CMD_PROVISION,      // 'W' -- interactive, serial only
     CMD_FORGET_WIFI,    // 'X'
     CMD_PAIR,           // 'P' -- opens the BLE pairing window, serial only
+    CMD_ROTATE_KEY,     // 'N' -- replaces the device key, serial only, confirmed (spec 006)
 } cmd_kind_t;
 
 typedef struct {
@@ -131,6 +132,32 @@ bool limit_allows(const limit_latch_t *latch, motion_t m, bool guard_pressed);
 // and margin_pct is added on top. 64-bit inside, so it cannot overflow.
 uint32_t roof_up_timeout_ms(uint32_t full_ms, int speed_pct, int margin_pct);
 
+// The open/close interlock (spec 007): the stepper turns only with the roof at
+// the top, and the roof closes only with the stepper parked.
+//   m               the motion a command would start (command_motion())
+//   closing         the roof-closing motion (the GPIO9-guarded drive)
+//   roof_up         current sensing latched the top (spec 004), or it was
+//                   restored from NVS after a reboot
+//   stepper_parked  the park switch (GPIO10, the CCW end) reads pressed now
+// Stop, speed, 'f' (MOTION_NONE) and opening are always allowed.
+typedef enum {
+    INTERLOCK_ALLOW,
+    INTERLOCK_ROOF_NOT_UP,          // a stepper turn before the roof is at the top
+    INTERLOCK_STEPPER_NOT_PARKED,   // closing with the stepper off its park switch
+} interlock_t;
+interlock_t open_close_interlock(motion_t m, motion_t closing, bool roof_up, bool stepper_parked);
+
+// At boot: restore the roof-up latch saved before the reboot? Only when one was
+// saved and the down switch (GPIO9) is not pressed -- a roof at the bottom
+// cannot be at the top, so that flag is stale (spec 007 FR-6).
+bool roof_up_restore(bool stored, bool down_switch_pressed);
+
+// After a switch's rising edge: is it really pressed? Only if every read
+// taken after the edge says so. A spike on the wire gives a high read or two,
+// then low (bench 2026-12-15: `w` stopped at once with GPIO10 untouched, and
+// the pin read released right after). No reads proves nothing.
+bool limit_press_confirmed(const bool *reads, size_t n);
+
 // ---------------------------------------------------------------------------
 // Roof-up from current (spec 004)
 // ---------------------------------------------------------------------------
@@ -188,3 +215,47 @@ uint32_t speed_to_duty(int pct);
 // Decodes %XX escapes and '+' as space, per application/x-www-form-urlencoded.
 // Writes at most out_len-1 characters plus a NUL. Returns the decoded length.
 size_t command_url_decode(const char *in, char *out, size_t out_len);
+
+// ---------------------------------------------------------------------------
+// BLE long reads (spec 005)
+//
+// NimBLE calls a characteristic's access callback once per ATT Read or Read
+// Blob, with the offset, and strips `offset` bytes from what the callback
+// appended. So the callback always appends the whole value; these rules pick
+// which whole value.
+// ---------------------------------------------------------------------------
+typedef enum {
+    BLE_PAIR_REFUSE,        // window shut, or a Read Blob from another connection
+    BLE_PAIR_HANDOVER,      // serve the key and close the window
+    BLE_PAIR_CONTINUE,      // the rest of a key read this connection started
+} ble_pair_read_t;
+
+// One-shot per long read, not per ATT request: a 32-byte key at the default
+// MTU (23) is a Read plus a Read Blob, and closing the window on the first
+// would refuse the second.
+ble_pair_read_t ble_pairing_read(uint16_t offset, bool window_open, bool conn_got_key);
+
+// True: render the status JSON now (a new read, or nothing kept for this
+// connection). False: serve this connection's snapshot, so every packet of
+// one long read comes from the same moment.
+bool ble_status_render_fresh(uint16_t offset, bool have_snapshot);
+
+// A phone the dock holds a bond for asks to pair again.
+//   KEEP:    the link is already encrypted with that bond -- the phone has not
+//            lost its keys (iOS did this on ATT 0x05, spec 005 G8).
+//   REFUSE:  the phone forgot the dock, but the pairing window is shut: a new
+//            bond needs BOOT or 'P', like any other (spec 006 FR-1, FR-3).
+//   REPLACE: the phone forgot the dock and the window is open.
+// KEEP and REFUSE both keep the bond and ignore the pairing.
+typedef enum { BLE_REPAIR_KEEP, BLE_REPAIR_REFUSE, BLE_REPAIR_REPLACE } ble_repair_t;
+ble_repair_t ble_repeat_pairing(bool link_encrypted, bool window_open);
+
+// Drop a connection that has made no authorised write for `limit_ms`, so an
+// idle phone -- a stranger's, or the app in the background -- cannot hold one
+// of the dock's two connection slots. Never while the pairing window is open:
+// pairing and the key read come before any signed write (spec 006 FR-4).
+bool ble_idle_drop(uint32_t idle_ms, uint32_t limit_ms, bool window_open);
+
+// Key rotation needs 'N' twice: the second within `window_ms` of the first.
+// `armed_ms` < 0 means no first press (spec 006 FR-5).
+bool key_rotation_confirmed(int64_t now_ms, int64_t armed_ms, uint32_t window_ms);

@@ -27,6 +27,8 @@ command_t command_parse(uint8_t c)
         return (command_t){ CMD_FORGET_WIFI, 0 };
     case 'P':
         return (command_t){ CMD_PAIR, 0 };
+    case 'N':
+        return (command_t){ CMD_ROTATE_KEY, 0 };
     default:
         break;
     }
@@ -143,6 +145,36 @@ uint32_t roof_up_timeout_ms(uint32_t full_ms, int speed_pct, int margin_pct)
     return ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
 }
 
+interlock_t open_close_interlock(motion_t m, motion_t closing, bool roof_up, bool stepper_parked)
+{
+    if ((m == MOTION_STEPPER_CW || m == MOTION_STEPPER_CCW) && !roof_up) {
+        return INTERLOCK_ROOF_NOT_UP;
+    }
+    if (m != MOTION_NONE && m == closing && !stepper_parked) {
+        return INTERLOCK_STEPPER_NOT_PARKED;
+    }
+    return INTERLOCK_ALLOW;
+}
+
+bool roof_up_restore(bool stored, bool down_switch_pressed)
+{
+    return stored && !down_switch_pressed;
+}
+
+bool limit_press_confirmed(const bool *reads, size_t n)
+{
+    if (n == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!reads[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+
 uint32_t is_mv_to_motor_ma(uint32_t mv, uint32_t ohms, uint32_t k_ilis)
 {
     if (ohms == 0) {
@@ -237,4 +269,35 @@ size_t command_url_decode(const char *in, char *out, size_t out_len)
 
     out[w] = '\0';
     return w;
+}
+
+ble_pair_read_t ble_pairing_read(uint16_t offset, bool window_open, bool conn_got_key)
+{
+    if (offset == 0) {
+        return window_open ? BLE_PAIR_HANDOVER : BLE_PAIR_REFUSE;
+    }
+    return conn_got_key ? BLE_PAIR_CONTINUE : BLE_PAIR_REFUSE;
+}
+
+bool ble_status_render_fresh(uint16_t offset, bool have_snapshot)
+{
+    return offset == 0 || !have_snapshot;
+}
+
+ble_repair_t ble_repeat_pairing(bool link_encrypted, bool window_open)
+{
+    if (link_encrypted) {
+        return BLE_REPAIR_KEEP;
+    }
+    return window_open ? BLE_REPAIR_REPLACE : BLE_REPAIR_REFUSE;
+}
+
+bool ble_idle_drop(uint32_t idle_ms, uint32_t limit_ms, bool window_open)
+{
+    return !window_open && idle_ms >= limit_ms;
+}
+
+bool key_rotation_confirmed(int64_t now_ms, int64_t armed_ms, uint32_t window_ms)
+{
+    return armed_ms >= 0 && now_ms >= armed_ms && now_ms - armed_ms <= (int64_t)window_ms;
 }

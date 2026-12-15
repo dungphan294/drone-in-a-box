@@ -11,6 +11,9 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "esp_rom_sys.h"
+#include "freertos/task.h"
+#include "nvs.h"
 #include "secrets.h"
 #include "actuator.h"
 #include "stepper_motor.h"
@@ -108,11 +111,35 @@ static bool motion_running(motion_t m)
 // Acting on the edge, as the sketch acts on its latched flag, means a press of
 // any length is caught. The motion is then latched: it stays refused until the
 // motor has started the other way, however the operator insists.
+// Re-read the pin after its edge, outside the lock (about 1 ms).
+static bool press_confirmed(limit_id_t which)
+{
+    bool reads[BOARD_LIMIT_CONFIRM_READS];
+    for (int i = 0; i < BOARD_LIMIT_CONFIRM_READS; i++) {
+        if (i > 0) {
+            esp_rom_delay_us(BOARD_LIMIT_CONFIRM_GAP_US);
+        }
+        reads[i] = limit_switch_pressed(which);
+    }
+    return limit_press_confirmed(reads, BOARD_LIMIT_CONFIRM_READS);
+}
+
 static void on_limit(limit_id_t which)
 {
+    const bool pressed = press_confirmed(which);
     LOCK();
     const motion_t m = GUARDS[which];
-    if (motion_running(m)) {
+    if (motion_running(m) && !pressed) {
+        // Not a press: leave the motor running and the latch alone, but say
+        // so, so noise on a switch wire shows on the bench.
+        char text[CONTROLLER_REPLY_MAX];
+        snprintf(text, sizeof(text),
+                 "Limit: %s edge ignored -- the switch did not stay pressed (noise on its wire?)",
+                 limit_switch_name(which));
+        note(text);
+        printf("%s\n", text);
+        fflush(stdout);
+    } else if (motion_running(m)) {
         char text[CONTROLLER_REPLY_MAX];
         if (which == LIMIT_ACTUATOR) {
             actuator_set('s', actuator_speed_pct());    // both inputs low
@@ -162,6 +189,35 @@ static bool refused_by_limit(command_t cmd, char *reply, size_t reply_len)
 static void motion_started(command_t cmd)
 {
     limit_latch_started(&s_latch, command_motion(cmd));
+}
+
+// ---------------------------------------------------------------------------
+// Open/close interlock (specs/007-open-close-interlock)
+// ---------------------------------------------------------------------------
+// The stepper turns only with the roof at the top, and the roof closes only
+// with the stepper parked at its CCW end. Every client arrives here, so the
+// dock's web page and the console are held to it as well as the app.
+#define PARK_LIMIT  LIMIT_STEPPER_CCW       // GPIO10: the stepper's park position
+
+static bool roof_up_latched(void);          // defined with the roof-up code below
+
+static bool refused_by_interlock(command_t cmd, char *reply, size_t reply_len)
+{
+    switch (open_close_interlock(command_motion(cmd), GUARDED_ACTUATOR_MOTION,
+                                 roof_up_latched(), limit_switch_pressed(PARK_LIMIT))) {
+    case INTERLOCK_ROOF_NOT_UP:
+        snprintf(reply, reply_len,
+                 "Blocked: roof not up -- extend until current sensing sees the top");
+        return true;
+    case INTERLOCK_STEPPER_NOT_PARKED:
+        snprintf(reply, reply_len,
+                 "Blocked: stepper not parked -- turn CCW (w) until the GPIO%d switch stops it",
+                 BOARD_LIMIT_STEPPER_CCW_PIN);
+        return true;
+    case INTERLOCK_ALLOW:
+    default:
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +304,59 @@ static uint32_t up_timer_remaining_ms(void)
     return left > 0 ? (uint32_t)(left / 1000) : 0;
 }
 
+// Roof at the top, as current sensing latched it (spec 004) or as restored
+// after a reboot (spec 007). The up-timer stop never sets it.
+static bool roof_up_latched(void)
+{
+    return limit_latch_is_tripped(&s_latch, UNSWITCHED_ACTUATOR_MOTION);
+}
+
+// ---------------------------------------------------------------------------
+// Roof-up across a reboot (spec 007 FR-5, FR-6)
+// ---------------------------------------------------------------------------
+// Without it, a reboot with the roof up and the stepper out locks the box: the
+// stepper needs roof-up, closing needs the stepper parked, and Extend at the
+// top draws no current, so current sensing cannot see the top again.
+//
+// The flash write happens on its own task, woken by a notification when the
+// latch may have changed. It reads the latch afresh, so the last write is
+// always the current state however the wake-ups bunch up, and no motor path
+// ever waits for flash.
+#define ROOF_NVS_NAMESPACE  "controller"
+#define ROOF_NVS_KEY        "roof_up"
+
+static TaskHandle_t s_roof_saver;           // NULL until controller_restore()
+static int8_t       s_roof_saved = -1;      // what NVS holds; saver task only after restore
+
+static void roof_up_maybe_changed(void)
+{
+    if (s_roof_saver != NULL) {
+        xTaskNotifyGive(s_roof_saver);
+    }
+}
+
+static void roof_saver_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        LOCK();
+        const int8_t up = roof_up_latched() ? 1 : 0;
+        UNLOCK();
+        if (up == s_roof_saved) {
+            continue;                       // one write per open and per close
+        }
+        nvs_handle_t h;
+        if (nvs_open(ROOF_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+            continue;
+        }
+        if (nvs_set_u8(h, ROOF_NVS_KEY, (uint8_t)up) == ESP_OK && nvs_commit(h) == ESP_OK) {
+            s_roof_saved = up;
+        }
+        nvs_close(h);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Roof-up from current (specs/004-roof-up-current-sense)
 // ---------------------------------------------------------------------------
@@ -296,6 +405,7 @@ static void on_current(uint32_t is_mv)
         case ROOF_UP_REACHED:
             limit_latch_trip(&s_latch, UNSWITCHED_ACTUATOR_MOTION);
             stop_actuator_and_say("Limit: roof up (current dropped) -- actuator stopped");
+            roof_up_maybe_changed();
             break;
         case ROOF_UP_FAULT:
             stop_actuator_and_say("Driver fault (IS high) -- actuator stopped");
@@ -337,10 +447,46 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len);
 bool controller_handle(uint8_t c, char *reply, size_t reply_len)
 {
     LOCK();
+    const bool was_up = roof_up_latched();
     const bool handled = handle_locked(c, reply, reply_len);
     up_timer_sync(command_parse(c));
+    if (roof_up_latched() != was_up) {
+        roof_up_maybe_changed();            // closing started: the top is behind us
+    }
     UNLOCK();
     return handled;
+}
+
+void controller_restore(void)
+{
+    uint8_t stored = 0;
+    nvs_handle_t h;
+    if (nvs_open(ROOF_NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_get_u8(h, ROOF_NVS_KEY, &stored) != ESP_OK) {
+            stored = 0;
+        }
+        nvs_close(h);
+    }
+
+    LOCK();
+    const bool down = limit_switch_pressed(LIMIT_ACTUATOR);
+    const bool restore = roof_up_restore(stored != 0, down);
+    if (restore) {
+        limit_latch_trip(&s_latch, UNSWITCHED_ACTUATOR_MOTION);
+        note("Roof up, remembered from before the reboot");
+    }
+    s_roof_saved = stored != 0 ? 1 : 0;
+    UNLOCK();
+
+    if (restore) {
+        printf("Roof:  up, remembered from before the reboot -- stepper allowed\n");
+    } else if (stored != 0) {
+        printf("Roof:  saved roof-up ignored -- the down switch is pressed\n");
+    }
+    fflush(stdout);
+
+    xTaskCreate(roof_saver_task, "roof_saver", 3072, NULL, tskIDLE_PRIORITY + 1, &s_roof_saver);
+    roof_up_maybe_changed();                // clears a stale flag; a no-op otherwise
 }
 
 static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
@@ -368,6 +514,13 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
     // stopped this motion. Only the direction into the switch is refused --
     // backing off is how it gets released -- and 's' is never touched.
     if (refused_by_limit(cmd, reply, reply_len)) {
+        note(reply);
+        return true;
+    }
+
+    // Roof and stepper (spec 007): after the limits, so a motion that is both
+    // at its switch and out of turn says the switch, the nearer cause.
+    if (refused_by_interlock(cmd, reply, reply_len)) {
         note(reply);
         return true;
     }
@@ -483,6 +636,12 @@ static bool handle_locked(uint8_t c, char *reply, size_t reply_len)
         // Opening the pairing window remotely would let an attacker create
         // their own way in. It takes a physical act at the console.
         snprintf(reply, reply_len, "pairing is opened from the serial console only");
+        break;
+
+    case CMD_ROTATE_KEY:
+        // A new key locks every paired app out; that takes someone at the
+        // console, never a remote client (spec 006 FR-5).
+        snprintf(reply, reply_len, "key rotation is serial-only");
         break;
 
     case CMD_IGNORE:
