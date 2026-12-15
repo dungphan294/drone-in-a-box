@@ -23,8 +23,9 @@
 // and a truncated body fails JSON.parse() in the browser, which reads as the
 // dock having gone away. One constant, derived, so adding a field is safe.
 // Keep the worst case under 512 bytes too: that is BLE's attribute limit, and
-// the status characteristic carries the same JSON (417 bytes at spec 004).
-#define CONTROLLER_STATUS_JSON_MAX  (448 + CONTROLLER_REPLY_MAX)
+// the status characteristic carries the same JSON (417 bytes at spec 004,
+// about 450 with spec 008's L-side current).
+#define CONTROLLER_STATUS_JSON_MAX  (480 + CONTROLLER_REPLY_MAX)
 
 void controller_init(void);
 

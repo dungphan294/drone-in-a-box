@@ -371,9 +371,12 @@ function render(s){
   // Pressed is what the pin reads now; blocked means the switch stopped that
   // direction and the dock refuses it until the motor goes the other way.
   const lim=(name,p,b)=>name+(b?' blocked':p?' pressed':' clear');
-  // Roof-up drive current from the BTS7960's R_IS (spec 004). Read it while
-  // the roof goes up and at the top to set the thresholds in board_config.h.
-  $('current').textContent=s.currentMa+' mA ('+s.isMv+' mV)';
+  // Drive current from the BTS7960's R_IS (roof up, spec 004) and L_IS (roof
+  // down, spec 008). Read them through a whole open and close to set the
+  // roof-up and pinch thresholds in board_config.h. Only the driving side's
+  // reading is meaningful; the other side's is not specified by the driver.
+  $('current').textContent='R '+s.currentMa+' mA ('+s.isMv+' mV) \u00b7 L '
+    +(s.currentLMa??'?')+' mA ('+(s.isLMv??'?')+' mV)';
   $('limits').textContent=[(s.blockedUp?'up blocked':'up clear'),
     lim('actuator',s.limitActuator,s.blockedActuator),
     lim('ccw',s.limitCcw,s.blockedCcw),lim('cw',s.limitCw,s.blockedCw)].join(' \u00b7 ');

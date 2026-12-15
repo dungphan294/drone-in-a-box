@@ -556,6 +556,72 @@ static void test_a_switch_edge_counts_only_if_it_stays_pressed(void)
     TEST_ASSERT_FALSE(limit_press_confirmed(pressed, 0));
 }
 
+// ---------------------------------------------------------------------------
+// U43-U46: pinch / obstruction stop (spec 008)
+// ---------------------------------------------------------------------------
+
+static const pinch_params_t PINCH = {
+    .blank_ms = 300, .inrush_ma = 4000, .trip_ma = 1200, .hold_ms = 100,
+};
+
+// Feed `frames` readings of `ma`, 32 ms apart. True as soon as one trips.
+static bool pinch_run(pinch_detector_t *d, int frames, uint32_t ma)
+{
+    for (int i = 0; i < frames; i++) {
+        if (pinch_detector_feed(d, 32, ma, &PINCH)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// U43: a hand in the way -- current held above the trip -- stops the motor,
+// and only once it has been there for the hold time.
+static void test_held_overcurrent_is_a_pinch(void)
+{
+    pinch_detector_t d;
+    pinch_detector_reset(&d);
+    TEST_ASSERT_FALSE(pinch_run(&d, 20, 800));          // normal running, past blanking
+    TEST_ASSERT_FALSE(pinch_run(&d, 3, 1500));          // 96 ms: not yet
+    TEST_ASSERT_TRUE(pinch_run(&d, 1, 1500));           // 128 ms: stop
+}
+
+// U44: one noisy frame, or spikes with dips between, never add up to a stop.
+static void test_short_spikes_are_not_a_pinch(void)
+{
+    pinch_detector_t d;
+    pinch_detector_reset(&d);
+    TEST_ASSERT_FALSE(pinch_run(&d, 20, 800));
+    for (int i = 0; i < 10; i++) {
+        TEST_ASSERT_FALSE(pinch_run(&d, 3, 1500));      // 96 ms high...
+        TEST_ASSERT_FALSE(pinch_run(&d, 1, 800));       // ...then a dip resets it
+    }
+}
+
+// U45: the motor's inrush after a start is not a pinch...
+static void test_inrush_during_blanking_is_allowed(void)
+{
+    pinch_detector_t d;
+    pinch_detector_reset(&d);
+    TEST_ASSERT_FALSE(pinch_run(&d, 9, 3000));          // 288 ms of inrush, under 4000
+    TEST_ASSERT_FALSE(pinch_run(&d, 10, 800));          // then it settles
+}
+
+// U46: ...but starting against something already trapped still stops: above
+// the inrush ceiling inside blanking, and at the trip level as soon as
+// blanking ends.
+static void test_start_against_an_obstruction_still_stops(void)
+{
+    pinch_detector_t d;
+    pinch_detector_reset(&d);
+    TEST_ASSERT_TRUE(pinch_run(&d, 4, 5000));           // stall at once: 128 ms
+    pinch_detector_reset(&d);
+    // 3000 mA throughout: allowed for the 300 ms blanking, then tripped by
+    // the time the hold has run on top of it.
+    TEST_ASSERT_FALSE(pinch_run(&d, 9, 3000));
+    TEST_ASSERT_TRUE(pinch_run(&d, 4, 3000));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -606,6 +672,10 @@ int main(void)
     RUN_TEST(test_open_close_interlock);
     RUN_TEST(test_roof_up_is_restored_unless_the_roof_is_down);
     RUN_TEST(test_a_switch_edge_counts_only_if_it_stays_pressed);
+    RUN_TEST(test_held_overcurrent_is_a_pinch);
+    RUN_TEST(test_short_spikes_are_not_a_pinch);
+    RUN_TEST(test_inrush_during_blanking_is_allowed);
+    RUN_TEST(test_start_against_an_obstruction_still_stops);
 
     return UNITY_END();
 }

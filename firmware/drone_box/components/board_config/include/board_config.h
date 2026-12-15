@@ -235,7 +235,8 @@
 // is a BTS7960: its R_IS pin sources the R high side's current / K_ILIS. The
 // roof-up drive is on RPWM (GPIO5), so R_IS carries it. Wiring:
 //   R_IS -- 680R -- GND, and R_IS -- 10k -- GPIO1, with 1uF from GPIO1 to GND.
-// L_IS is not connected. GPIO1 is ADC1_CH0: ADC2 is unusable while Wi-Fi runs.
+// L_IS goes to GPIO2 for the pinch stop (below). GPIO1 is ADC1_CH0: ADC2 is
+// unusable while Wi-Fi runs.
 //
 // The roof is "up" when, after the blanking time, real running current has been
 // seen and the current then stays below STOP_MA for SETTLE_MS: the actuator's
@@ -255,6 +256,30 @@
 // Above this the IS pin is signalling a BTS7960 fault (overtemperature, short),
 // not load: normal current keeps it under 1 V with 680R.
 #define BOARD_IS_FAULT_MV          2000
+
+// Pinch / obstruction stop (specs/008-pinch-stop). L_IS reports the roof-down
+// drive (LPWM, GPIO4) the way R_IS reports roof-up. Wiring, same network:
+//   L_IS -- 680R -- GND, and L_IS -- 10k -- GPIO2, with 1uF from GPIO2 to GND.
+// GPIO2 is ADC1_CH1. Each IS pin is read only while its own side drives: in
+// slow decay the other high side conducts in reverse, where IS is unspecified.
+//
+// While the actuator is driven, current at or above PINCH_*_MA for HOLD_MS
+// means something is in the way (a hand, the roof jammed): stop at once. For
+// the first BLANK_MS after a start or speed change the motor's inrush is
+// allowed, and only INRUSH_MA trips -- so a start onto a trapped hand still stops.
+//
+// The *_MA values are PLACEHOLDERS, on the low (safe) side: a false stop is a
+// nuisance, a missed pinch is an injury. Tune on the dock: read Current R / L
+// on the web page through a whole open and close at the speed you use, then
+// set each trip about 1.5x the highest running reading, and check that
+// holding the roof by hand (gloved, with a stick first) stops it.
+// Lower speed draws less stall current: tune at the slowest speed used.
+#define BOARD_CURRENT_SENSE_L_PIN  2
+#define BOARD_PINCH_BLANK_MS       300
+#define BOARD_PINCH_INRUSH_MA      4000
+#define BOARD_PINCH_EXTEND_MA      1500   // roof up, R_IS: lifting the roof
+#define BOARD_PINCH_RETRACT_MA     1200   // roof down, L_IS: the hand-trap direction
+#define BOARD_PINCH_HOLD_MS        100
 
 // ===========================================================================
 // Safety: the dead-man switch

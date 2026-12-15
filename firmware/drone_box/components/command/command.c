@@ -216,6 +216,32 @@ roof_up_event_t roof_up_detector_feed(roof_up_detector_t *d, uint32_t dt_ms,
     return ROOF_UP_NONE;
 }
 
+static uint32_t add_sat(uint32_t a, uint32_t b)
+{
+    return a > UINT32_MAX - b ? UINT32_MAX : a + b;
+}
+
+void pinch_detector_reset(pinch_detector_t *d)
+{
+    d->driving_ms = 0;
+    d->high_ms    = 0;
+}
+
+bool pinch_detector_feed(pinch_detector_t *d, uint32_t dt_ms, uint32_t motor_ma,
+                         const pinch_params_t *p)
+{
+    d->driving_ms = add_sat(d->driving_ms, dt_ms);
+    // Inside blanking the motor's inrush is normal: only a far higher current
+    // counts, so a start against a trapped hand still stops.
+    const uint32_t limit = d->driving_ms <= p->blank_ms ? p->inrush_ma : p->trip_ma;
+    if (motor_ma < limit) {
+        d->high_ms = 0;                     // must be continuous
+        return false;
+    }
+    d->high_ms = add_sat(d->high_ms, dt_ms);
+    return d->high_ms >= p->hold_ms;
+}
+
 int speed_clamp(int pct)
 {
     if (pct > 100)            return 100;

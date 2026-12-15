@@ -1,6 +1,6 @@
 // Dock lift firmware: one linear actuator on a BTS7960 (IBT-2) driver plus a
 // four-wire stepper, ESP32-S3. Pins and tunables are in board_config.h.
-// Wiring: GPIO5 -> RPWM (extend), GPIO4 -> LPWM (retract), R_IS -> GPIO1 (current), GPIO15-18 -> stepper IN1-IN4, grounds common.
+// Wiring: GPIO5 -> RPWM (extend), GPIO4 -> LPWM (retract), R_IS -> GPIO1 and L_IS -> GPIO2 (current), GPIO15-18 -> stepper IN1-IN4, grounds common.
 // Limit switches (NC, C -> GND), as LimitSwitchMotor.ino: GPIO9 stops the actuator
 // drive on GPIO4 (r), GPIO10 stepper CCW (w), GPIO11 stepper CW (c). A stopped
 // direction stays refused until the motor has moved the other way.
@@ -106,6 +106,9 @@ static void banner(void)
            BOARD_CURRENT_SENSE_PIN, BOARD_ROOF_UP_STOP_MA, BOARD_ROOF_UP_SETTLE_MS);
     printf("       or after %d ms at 100%% (+%d%%) as a fallback\n",
            BOARD_ROOF_UP_MS, BOARD_ROOF_UP_MARGIN_PCT);
+    printf("Pinch: stops at %d mA up (R_IS, GPIO%d) / %d mA down (L_IS, GPIO%d) for %d ms\n",
+           BOARD_PINCH_EXTEND_MA, BOARD_CURRENT_SENSE_PIN,
+           BOARD_PINCH_RETRACT_MA, BOARD_CURRENT_SENSE_L_PIN, BOARD_PINCH_HOLD_MS);
     printf("Step:  c = clockwise, w = counter-clockwise, f = off"
            " -- %d steps/rev at %d rpm\n", STEPPER_STEPS_PER_REV, STEPPER_RPM);
     printf("       pressing the other direction reverses it where it stands, no ramp\n");

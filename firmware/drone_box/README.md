@@ -25,6 +25,7 @@ Target: **ESP32-S3**, **ESP-IDF v6.0.2**.
 | GPIO4 | LPWM | Input B — "retract", roof down |
 | — | R_EN, L_EN | Tied high (enabled) |
 | GPIO1 | R_IS | Current sense, through 680 Ω to GND and 10 kΩ / 1 µF — see [Roof-up from current](#roof-up-from-current) |
+| GPIO2 | L_IS | Same network — see [Pinch stop](#pinch-stop) |
 | GND | GND | Must be common, or nothing works |
 
 The BTS7960 takes its motor supply separately. With both inputs low it turns
@@ -380,7 +381,7 @@ The timer in [Roof-up auto-stop](#roof-up-auto-stop) stays as the fallback.
  R_IS ──┬── 680 Ω ── GND          V = I_motor / 8500 × 680  →  80 mV per amp
         └── 10 kΩ ──┬── GPIO1     RC averages the 20 kHz PWM; 10 kΩ limits pin current
                     1 µF
-                    GND           L_IS is not connected
+                    GND           L_IS: same network to GPIO2, see Pinch stop
 ```
 
 ADC continuous mode (DMA) samples at 2 kHz; the frame interrupt wakes a task
@@ -393,6 +394,45 @@ R_IS → GND unpowered and fix `BOARD_CURRENT_SENSE_OHMS`.
 
 The rule is host tested (U29–U34); the design is in
 [`specs/004-roof-up-current-sense`](../../specs/004-roof-up-current-sense/spec.md).
+
+## Pinch stop
+
+If something (a hand, a jammed roof) blocks the actuator, its current climbs
+towards stall. Whichever way it is driven, the firmware stops it when the
+**driving side's** current stays at or above the trip level for
+`BOARD_PINCH_HOLD_MS` (100 ms):
+`Pinch: <mA> mA while driving B (down) -- actuator stopped`.
+
+| Direction | Read on | Trip level |
+| --- | --- | --- |
+| `e` / `A` — roof up (RPWM) | R_IS → GPIO1 | `BOARD_PINCH_EXTEND_MA` |
+| `r` / `B` — roof down (LPWM) | L_IS → GPIO2 | `BOARD_PINCH_RETRACT_MA` |
+
+```
+ L_IS ──┬── 680 Ω ── GND
+        └── 10 kΩ ──┬── GPIO2 (ADC1_CH1)
+                    1 µF
+                    GND
+```
+
+Only the driving side is read: in slow decay the other high side conducts in
+reverse, where the BTS7960 does not specify IS. For `BOARD_PINCH_BLANK_MS`
+after a start, reversal or speed change, the motor's inrush is allowed and only
+`BOARD_PINCH_INRUSH_MA` trips, so starting onto a trapped hand still stops.
+Blanking restarts only when the duties change, so repeating a key does not
+keep it lenient. Both IS pins also stop the actuator at the driver's fault
+level. The stop is a plain stop (brake); the next `e`/`r` is allowed, so the
+roof can be moved off whatever was caught.
+
+**The trip levels are placeholders, set low on purpose.** Tune them with the
+**Current** row on the web page (`R … · L …`): run a full open and close at the
+slowest speed you use, note the highest running reading per direction, and set
+each trip to about 1.5× that, below the stall current. Then run P01–P05.
+At the bottom, if the roof seats hard before GPIO9 trips, the pinch stop can
+fire there; set the switch to trip first.
+
+Host tested (U43–U46); the design is in
+[`specs/008-pinch-stop`](../../specs/008-pinch-stop/spec.md).
 
 ## Web UI
 
@@ -883,6 +923,10 @@ the CMake file fails with a clear message if it is not.
 | U39 | `test_key_rotation_needs_a_second_press_in_time` | `N` rotates the key only when pressed again within 5 s; `N` parses, `n` does not |
 | U40 | `test_open_close_interlock` | **The stepper only with the roof up; closing only with GPIO10 pressed**, for every motion; opening, stop and `f` never refused; follows the closing motion, not a key; raw `B` = `r` |
 | U41 | `test_roof_up_is_restored_unless_the_roof_is_down` | A saved roof-up comes back after a reboot, unless GPIO9 reads pressed |
+| U43 | `test_held_overcurrent_is_a_pinch` | **Current held above the trip for the hold time stops the motor**; one frame short does not |
+| U44 | `test_short_spikes_are_not_a_pinch` | Spikes shorter than the hold, with dips between, never add up to a stop |
+| U45 | `test_inrush_during_blanking_is_allowed` | Inrush under the inrush ceiling during blanking is not a pinch |
+| U46 | `test_start_against_an_obstruction_still_stops` | **Starting against an obstruction stops**: above the inrush ceiling at once, or at the trip level as soon as blanking ends |
 | U42 | `test_a_switch_edge_counts_only_if_it_stays_pressed` | **A switch edge stops a motor only if every read after it says pressed**; a spike (one high read, then low) or no reads is ignored. Bench 2026-12-15: `w` stopped at once with GPIO10 untouched |
 | U19 | `test_the_two_sides_never_overlap` | `c` and `w` are the stepper's energising commands, `f` is not, and over all 256 bytes no command is on both sides |
 
@@ -1014,6 +1058,19 @@ reads high; an unplugged NC wire reads the same.
 | C06 | No false stop | `e`, load or hold the roof mid-travel | No `roof up` line | Current rises, never falls below `STOP_MA` |
 | C07 | **Loose sense wire** | unplug R_IS, `e` to the top | No `roof up` line; the timer's `Up:` line stops it | Fallback works |
 | C08 | Pin voltage | meter on GPIO1 during C02 and at stall | Always < 3.3 V | — |
+
+### Pinch stop
+
+Test with a stick or a gloved hand first, never a bare hand until P02 and P03 pass.
+
+| ID | Purpose | Input | Expected output | Expected behaviour |
+| --- | --- | --- | --- | --- |
+| P01 | Running current | `5` then full open `e` and close `r`, watch Current R / L | No `Pinch` line | Note the highest R while up and L while down; set the trips ~1.5× above |
+| P02 | **Pinch closing** | `r`, block the roof mid-travel | `Pinch: … while driving B (down) -- actuator stopped` | Stops within ~0.2 s of the block |
+| P03 | **Pinch opening** | `e`, hold the roof down mid-travel | `Pinch: … while driving A (up) -- actuator stopped` | Same |
+| P04 | Start onto obstruction | roof blocked, then `r` | `Pinch` line | Stops; `e` then moves it away |
+| P05 | No false stop | full open and close at `5` and at `0` | No `Pinch` line | Roof-up and GPIO9 stops behave as before |
+| P06 | Pin voltage | meter on GPIO2 during P02 | Always < 3.3 V | — |
 
 ### Stepper and the interlock
 

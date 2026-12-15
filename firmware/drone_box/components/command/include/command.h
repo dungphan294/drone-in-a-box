@@ -196,6 +196,30 @@ roof_up_event_t roof_up_detector_feed(roof_up_detector_t *d, uint32_t dt_ms,
                                       uint32_t motor_ma, uint32_t is_mv,
                                       const roof_up_params_t *p);
 
+// ---------------------------------------------------------------------------
+// Pinch / obstruction stop (spec 008)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t blank_ms;      // after a start or speed change: inrush allowed this long
+    uint32_t inrush_ma;     // inside blanking, only this trips
+    uint32_t trip_ma;       // after blanking: at or above this is an obstruction
+    uint32_t hold_ms;       // ...for this long, so one noisy frame is not a stop
+} pinch_params_t;
+
+typedef struct {
+    uint32_t driving_ms;    // since the last reset (saturates)
+    uint32_t high_ms;       // continuous time at or above the active limit
+} pinch_detector_t;
+
+// Start of a drive, a direction change or a speed change: blanking starts again.
+void pinch_detector_reset(pinch_detector_t *d);
+
+// One reading of the *driving* side's current, `dt_ms` after the previous one.
+// True = obstruction: stop the actuator now.
+bool pinch_detector_feed(pinch_detector_t *d, uint32_t dt_ms, uint32_t motor_ma,
+                         const pinch_params_t *p);
+
 // Raise a speed below the stall floor up to it. Returns the usable percent.
 int speed_clamp(int pct);
 

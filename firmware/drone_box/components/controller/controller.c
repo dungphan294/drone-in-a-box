@@ -373,34 +373,107 @@ static const roof_up_params_t ROOF_UP_PARAMS = {
     .fault_mv  = BOARD_IS_FAULT_MV,
 };
 
-static uint32_t           s_is_mv;            // under the lock: last reading
-static uint32_t           s_motor_ma;         // under the lock
+static uint32_t           s_is_mv;            // under the lock: last R_IS reading
+static uint32_t           s_motor_ma;         // under the lock: R side
+static uint32_t           s_is_l_mv;          // under the lock: last L_IS reading
+static uint32_t           s_motor_l_ma;       // under the lock: L side
 static int64_t            s_last_reading_us;  // under the lock
+
+// ---------------------------------------------------------------------------
+// Pinch / obstruction stop (specs/008-pinch-stop)
+// ---------------------------------------------------------------------------
+// A hand, or anything else, in the way makes the motor current climb towards
+// stall. Whichever way the actuator is driven, current held above that
+// direction's trip level stops it. The IS pin read is the driving side's:
+// R_IS for input A (RPWM), L_IS for input B (LPWM). In slow decay the other
+// high side conducts in reverse, where the BTS7960 does not specify IS.
+static const pinch_params_t PINCH_A = {          // input A, RPWM: roof up
+    .blank_ms  = BOARD_PINCH_BLANK_MS,
+    .inrush_ma = BOARD_PINCH_INRUSH_MA,
+    .trip_ma   = BOARD_PINCH_EXTEND_MA,
+    .hold_ms   = BOARD_PINCH_HOLD_MS,
+};
+static const pinch_params_t PINCH_B = {          // input B, LPWM: roof down
+    .blank_ms  = BOARD_PINCH_BLANK_MS,
+    .inrush_ma = BOARD_PINCH_INRUSH_MA,
+    .trip_ma   = BOARD_PINCH_RETRACT_MA,
+    .hold_ms   = BOARD_PINCH_HOLD_MS,
+};
+
+static pinch_detector_t s_pinch;              // under the lock
+static motion_t         s_pinch_motion = MOTION_NONE;   // under the lock
+
+// After every command, under the lock. Blanking (inrush allowed) starts again
+// only when the duties really changed -- a start, reversal or speed change --
+// so a client repeating the same key cannot keep the detector lenient.
+static void pinch_sync(uint32_t duty_a_before, uint32_t duty_b_before)
+{
+    if (actuator_duty_a() != duty_a_before || actuator_duty_b() != duty_b_before) {
+        pinch_detector_reset(&s_pinch);
+        s_pinch_motion = actuator_motion_from_duties(actuator_duty_a(), actuator_duty_b());
+    }
+}
 
 static void stop_actuator_and_say(const char *text)
 {
     up_timer_cancel();
     actuator_set('s', actuator_speed_pct());
     roof_up_detector_reset(&s_roof_detector);
+    pinch_detector_reset(&s_pinch);
+    s_pinch_motion = MOTION_NONE;
     note(text);
     printf("%s\n", text);
     fflush(stdout);
 }
 
 // Current-sense task, once per ADC frame.
-static void on_current(uint32_t is_mv)
+static void on_current(uint32_t r_mv, uint32_t l_mv)
 {
     LOCK();
     const int64_t now = esp_timer_get_time();
     const uint32_t dt_ms = s_last_reading_us ? (uint32_t)((now - s_last_reading_us) / 1000)
                                              : CURRENT_SENSE_FRAME_MS;
     s_last_reading_us = now;
-    s_is_mv    = is_mv;
-    s_motor_ma = is_mv_to_motor_ma(is_mv, BOARD_CURRENT_SENSE_OHMS, BOARD_BTS7960_K_ILIS);
+    s_is_mv      = r_mv;
+    s_motor_ma   = is_mv_to_motor_ma(r_mv, BOARD_CURRENT_SENSE_OHMS, BOARD_BTS7960_K_ILIS);
+    s_is_l_mv    = l_mv;
+    s_motor_l_ma = is_mv_to_motor_ma(l_mv, BOARD_CURRENT_SENSE_OHMS, BOARD_BTS7960_K_ILIS);
 
     const motion_t m = actuator_motion_from_duties(actuator_duty_a(), actuator_duty_b());
+    if (m != s_pinch_motion) {
+        // Started or reversed by a path that bypassed pinch_sync (a limit
+        // stop, a raw hold): blank from here.
+        pinch_detector_reset(&s_pinch);
+        s_pinch_motion = m;
+    }
+    if (m != MOTION_ACTUATOR_A && m != MOTION_ACTUATOR_B) {
+        roof_up_detector_reset(&s_roof_detector);
+        UNLOCK();
+        return;
+    }
+
+    // Only the driving side's IS is the motor current (see the pinch block).
+    const bool     on_r     = (m == MOTION_ACTUATOR_A);
+    const uint32_t drive_mv = on_r ? r_mv : l_mv;
+    const uint32_t drive_ma = on_r ? s_motor_ma : s_motor_l_ma;
+
+    if (drive_mv >= BOARD_IS_FAULT_MV) {
+        stop_actuator_and_say(on_r ? "Driver fault (R_IS high) -- actuator stopped"
+                                   : "Driver fault (L_IS high) -- actuator stopped");
+        UNLOCK();
+        return;
+    }
+    if (pinch_detector_feed(&s_pinch, dt_ms, drive_ma, on_r ? &PINCH_A : &PINCH_B)) {
+        char text[CONTROLLER_REPLY_MAX];
+        snprintf(text, sizeof(text), "Pinch: %lu mA while %s -- actuator stopped",
+                 (unsigned long)drive_ma, on_r ? "driving A (up)" : "driving B (down)");
+        stop_actuator_and_say(text);
+        UNLOCK();
+        return;
+    }
+
     if (m == UNSWITCHED_ACTUATOR_MOTION) {
-        switch (roof_up_detector_feed(&s_roof_detector, dt_ms, s_motor_ma, is_mv,
+        switch (roof_up_detector_feed(&s_roof_detector, dt_ms, drive_ma, drive_mv,
                                       &ROOF_UP_PARAMS)) {
         case ROOF_UP_REACHED:
             limit_latch_trip(&s_latch, UNSWITCHED_ACTUATOR_MOTION);
@@ -414,11 +487,6 @@ static void on_current(uint32_t is_mv)
             break;
         }
     } else {
-        // R_IS only sees the R side, but a fault level is a fault whichever way
-        // the actuator is driven.
-        if (m != MOTION_NONE && is_mv >= BOARD_IS_FAULT_MV) {
-            stop_actuator_and_say("Driver fault (IS high) -- actuator stopped");
-        }
         roof_up_detector_reset(&s_roof_detector);
     }
     UNLOCK();
@@ -448,8 +516,10 @@ bool controller_handle(uint8_t c, char *reply, size_t reply_len)
 {
     LOCK();
     const bool was_up = roof_up_latched();
+    const uint32_t duty_a = actuator_duty_a(), duty_b = actuator_duty_b();
     const bool handled = handle_locked(c, reply, reply_len);
     up_timer_sync(command_parse(c));
+    pinch_sync(duty_a, duty_b);
     if (roof_up_latched() != was_up) {
         roof_up_maybe_changed();            // closing started: the top is behind us
     }
@@ -663,7 +733,8 @@ void controller_status_json(char *out, size_t out_len)
              "\"limitActuator\":%s,\"limitCcw\":%s,\"limitCw\":%s,"
              "\"blockedActuator\":%s,\"blockedCcw\":%s,\"blockedCw\":%s,"
              "\"upStopInMs\":%lu,\"blockedUp\":%s,"
-             "\"currentMa\":%lu,\"isMv\":%lu,\"event\":\"%s\"}",
+             "\"currentMa\":%lu,\"isMv\":%lu,\"currentLMa\":%lu,\"isLMv\":%lu,"
+             "\"event\":\"%s\"}",
              actuator_direction(), actuator_speed_pct(),
              (unsigned long)actuator_duty_a(), (unsigned long)actuator_duty_b(),
              actuator_slow_decay() ? "true" : "false",
@@ -679,6 +750,7 @@ void controller_status_json(char *out, size_t out_len)
              (unsigned long)up_timer_remaining_ms(),
              limit_latch_is_tripped(&s_latch, UNSWITCHED_ACTUATOR_MOTION) ? "true" : "false",
              (unsigned long)s_motor_ma, (unsigned long)s_is_mv,
+             (unsigned long)s_motor_l_ma, (unsigned long)s_is_l_mv,
              s_last_event);
     UNLOCK();
 }
